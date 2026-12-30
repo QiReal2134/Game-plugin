@@ -1,0 +1,135 @@
+// @vitest-environment jsdom
+import { createApp, nextTick, type App } from 'vue';
+import { afterEach, expect, it, vi } from 'vitest';
+import GameView from '../web/views/game/GameView.vue';
+
+const game = vi.hoisted(() => ({
+  leave: vi.fn(), status: vi.fn(), queue: vi.fn(),
+  start: vi.fn(), finish: vi.fn(), map: vi.fn(),
+}));
+vi.mock('@web/stores/auth', () => ({ useAuthStore: () => ({ currentUid: 'local', isLoggedIn: true }) }));
+vi.mock('@web/stores/site', () => ({ useSiteStore: () => ({ config: { plugins: { game: true } }, notify() {} }) }));
+vi.mock('@web/components/AvatarBadge.vue', () => ({ default: {} }));
+vi.mock('@web/components/IconSvg.vue', () => ({ default: { render: () => null } }));
+vi.mock('../web/game-api', () => ({
+  gameApi: {
+    getGameLeaderboard: async () => ({ items: [], myStats: null, lobby: { queuedCount: 0, activeMatches: 0 } }),
+    getGameProgress: async () => ({ completed: [], keys: [], totalDeaths: 0, playSeconds: 0 }),
+    getGameMatchStatus: game.status, leaveGameMatch: game.leave, joinGameQueue: game.queue,
+  },
+}));
+vi.mock('../web/views/game/levelDevilController', () => ({
+  loadLevelDevilRuntime: async () => ({}),
+  LevelDevilController: class {
+    startOnlineMatch = game.start;
+    finishOnlineMatch = game.finish;
+    returnToMap = game.map;
+    hasLegacySave() { return false; }
+    mergeCloudSave(save: unknown) { return save; }
+    setOnlineRelayMode() {}
+    destroy() {}
+  },
+}));
+
+const match = {
+  matchId: 'first', mySlot: 0, round: 1, levelIdx: 2, scores: { p1: 0, p2: 0 },
+  p1: { name: 'A' }, p2: { name: 'B' }, winScore: 5,
+};
+const summary = {
+  matchId: match.matchId, winnerSlot: 1, p1Score: 0, p2Score: 1,
+  ratingDelta: { p1: -1, p2: 1 }, finishReason: 'forfeit',
+};
+let app: App;
+async function mount() {
+  let stream: EventTarget;
+  vi.stubGlobal('EventSource', class extends EventTarget {
+    static OPEN = 1;
+    readyState = 1;
+    constructor() { super(); stream = this; }
+    close() {}
+  });
+  app = createApp(GameView);
+  app.mount(document.body.appendChild(document.createElement('main')));
+  await nextTick();
+  return async (name: string, data: unknown) => {
+    stream.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+    await nextTick();
+  };
+}
+function button(text: string) {
+  const node = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text);
+  if (!node) throw new Error(`Missing button ${text}`);
+  return node;
+}
+afterEach(() => {
+  app.unmount();
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+it.each([
+  [null, '退出状态未确认'],
+  [{ status: 'active', matchId: 'first' }, '退出失败，对局仍在进行'],
+  [{ status: 'settling', matchId: 'first' }, '对局正在结算'],
+] as const)('keeps the game and retry action after an unconfirmed leave (%o)', async (status, message) => {
+  const emit = await mount();
+  expect(document.body.textContent).toContain('重开：R');
+  await emit('match_found', match);
+  expect(document.body.textContent).not.toMatch(/重开：|暂停：|返回地图|本地双人/);
+  const leave = button('认输退出');
+  expect(leave.closest('.game-stage-wrap')).toBe(button('退出全屏').closest('.game-stage-wrap'));
+  if (status) {
+    game.leave.mockResolvedValueOnce({ forfeited: false });
+    game.status.mockResolvedValueOnce(status);
+  } else {
+    game.leave.mockRejectedValueOnce(new Error('offline'));
+    game.status.mockRejectedValueOnce(new Error('offline'));
+  }
+  leave.click();
+  leave.click();
+  await nextTick();
+  expect(button('退出中…').disabled).toBe(true);
+  await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toBe(message));
+  expect(game.leave).toHaveBeenCalledExactlyOnceWith('first');
+  expect(game.finish).not.toHaveBeenCalled();
+  expect(game.map).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(document.querySelector('canvas'));
+  game.leave.mockRejectedValueOnce(new Error('response lost'));
+  game.status.mockResolvedValueOnce({ status: 'idle', matchId: null });
+  button('重试认输').click();
+  await vi.waitFor(() => expect(game.map).toHaveBeenCalledOnce());
+  expect(document.body.textContent).toContain('返回地图');
+});
+
+it('settles once when the event arrives before HTTP and ignores late responses during the next match', async () => {
+  const emit = await mount();
+  await emit('match_found', match);
+  let resolve!: (value: unknown) => void;
+  game.leave.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  button('认输退出').click();
+  await emit('match_end', summary);
+  await emit('match_found', { ...match, matchId: 'second' });
+  resolve({ forfeited: true, summary });
+  await emit('match_end', summary);
+  expect(game.finish).toHaveBeenCalledExactlyOnceWith(1, { p1: 0, p2: 1 });
+  expect(game.map).not.toHaveBeenCalled();
+  expect(button('认输退出').disabled).toBe(false);
+});
+
+it('does not reopen a finished match when the matchmaking response was delayed', async () => {
+  const emit = await mount();
+  let resolve!: (value: unknown) => void;
+  game.queue.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  button('在线匹配').click();
+  await vi.waitFor(() => expect(game.queue).toHaveBeenCalledOnce());
+  await emit('match_found', match);
+  game.leave.mockResolvedValueOnce({ forfeited: true, summary });
+  button('认输退出').click();
+  await vi.waitFor(() => expect(game.finish).toHaveBeenCalledOnce());
+  resolve({ status: 'matched', match, queuedCount: 0 });
+  await nextTick();
+  await nextTick();
+  expect(game.start).toHaveBeenCalledOnce();
+  expect(document.body.textContent).toContain('对局结束');
+});

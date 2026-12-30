@@ -1,0 +1,62 @@
+name: Cardien compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: Cardien commit or release tag
+        type: string
+      plugin_ref:
+        description: GXSC-plugin commit or release tag
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [game, both]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: game
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: QiReal2134/Cardien
+          ref: ${{ inputs.core_ref || vars.CARDIEN_CORE_REF || 'main' }}
+          path: core
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.mode == 'both'
+        with:
+          repository: QiReal2134/GXSC-plugin
+          ref: ${{ inputs.plugin_ref || vars.GXSC_PLUGIN_REF || 'main' }}
+          path: gxsc
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: core/package-lock.json
+      - name: Install extensions and verify the assembled site
+        run: |
+          git -C core rev-parse HEAD
+          git -C game rev-parse HEAD
+          node core/scripts/game-components.mjs install game
+          if [ -d gxsc ]; then
+            git -C gxsc rev-parse HEAD
+            node core/scripts/components.mjs install gxsc
+          fi
+          node core/scripts/game-components.mjs status
+          npm --prefix core ci --prefer-offline --no-audit --no-fund
+          npm --prefix core run check
