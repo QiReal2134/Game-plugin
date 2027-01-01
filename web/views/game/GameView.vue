@@ -27,6 +27,7 @@ interface MatchPlayer {
 
 interface ActiveOnlineMatch {
   matchId: string;
+  mode?: 'queue' | 'room';
   mySlot: 0 | 1;
   p1: MatchPlayer;
   p2: MatchPlayer;
@@ -112,6 +113,7 @@ const lastMatchSummary = ref<{
   scoreText: string;
   opponentName: string;
   ratingDelta: number;
+  ranked: boolean;
   finishReason: string;
 } | null>(null);
 
@@ -351,7 +353,7 @@ function startPeerSession(session: GamePeerSession) {
   });
 }
 
-async function handleOnlineRoundWin(matchId: string, round: number) {
+async function handleOnlineRoundWin(matchId: string, round: number, goalPos?: { x: number; y: number }) {
   const seq = generation;
   const current = () => seq === generation && activeMatch.value?.matchId === matchId && activeMatch.value.round === round;
   // A win is emitted once. Reuse the same round so a lost response cannot score twice.
@@ -359,7 +361,16 @@ async function handleOnlineRoundWin(matchId: string, round: number) {
     if (delay) await new Promise(resolve => window.setTimeout(resolve, delay));
     if (!current()) return;
     try {
-      if ((await api.claimGameRoundWin({ matchId, round })).accepted) return;
+      const res = await api.claimGameRoundWin({
+        matchId,
+        round,
+        ...(goalPos ? { x: goalPos.x, y: goalPos.y } : {}),
+      });
+      if (res.accepted) return;
+      if (res.disputed) {
+        if (current()) site.notify('回合核验未通过', 'error');
+        return;
+      }
     } catch {
       // The SSE round_start or match_end event can also confirm this request.
     }
@@ -410,13 +421,37 @@ function enterOnlineMatch(match: ActiveOnlineMatch) {
   }
 }
 
+function getEventSourceClosedState(): number {
+  return typeof EventSource !== 'undefined' && typeof EventSource.CLOSED === 'number'
+    ? EventSource.CLOSED
+    : 2;
+}
+
+function getEventSourceOpenState(): number {
+  return typeof EventSource !== 'undefined' && typeof EventSource.OPEN === 'number'
+    ? EventSource.OPEN
+    : 1;
+}
+
 function connectMatchStream() {
-  if (!auth.isLoggedIn || !controller || eventSource) return;
+  if (!auth.isLoggedIn || !controller) return;
+  const closedState = getEventSourceClosedState();
+  if (eventSource && eventSource.readyState !== closedState) return;
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
   relayId = crypto.getRandomValues(new Uint32Array(4)).join('-');
   const es = new EventSource(
     '/api/game/match/stream?relayId=' + relayId + (shouldAdvertiseP2P() ? '&p2p=1&trickle=1' : '')
   );
   eventSource = es;
+
+  es.addEventListener('error', () => {
+    if (es === eventSource && es.readyState === getEventSourceClosedState()) {
+      eventSource = null;
+    }
+  });
 
   es.addEventListener('connected', () => {
     if (es !== eventSource) return;
@@ -498,6 +533,29 @@ function connectMatchStream() {
     }
   });
 
+  es.addEventListener('round_verify', (ev) => {
+    if (es !== eventSource) return;
+    try {
+      const data = JSON.parse((ev as MessageEvent).data) as {
+        matchId: string;
+        round: number;
+        winnerSlot: 0 | 1;
+      };
+      const cur = activeMatch.value;
+      if (!cur || cur.matchId !== data.matchId || cur.round !== data.round) return;
+      if (data.winnerSlot === cur.mySlot) return;
+      const confirmed = Boolean(controller?.hasObservedRemoteGoal?.(data.matchId, data.round));
+      void api.confirmGameRoundWin({
+        matchId: data.matchId,
+        round: data.round,
+        winnerSlot: data.winnerSlot,
+        confirmed,
+      }).catch(() => {});
+    } catch {
+      /* ignore malformed round_verify */
+    }
+  });
+
   es.addEventListener('match_end', (ev) => {
     if (es !== eventSource) return;
     try {
@@ -532,14 +590,23 @@ async function waitForStream() {
   connectMatchStream();
   const es = eventSource;
   if (!es) throw new Error('游戏未就绪');
-  if (es.readyState === EventSource.OPEN) return;
+  const openState = getEventSourceOpenState();
+  const closedState = getEventSourceClosedState();
+  if (es.readyState === openState) return;
+  if (es.readyState === closedState) {
+    if (eventSource === es) eventSource = null;
+    throw new Error('连接失败，请重试');
+  }
   await new Promise<void>((resolve, reject) => {
     const finish = () => {
       clearTimeout(timeout);
       es.removeEventListener('open', finish);
       es.removeEventListener('error', finish);
-      if (eventSource === es && es.readyState === EventSource.OPEN) resolve();
-      else reject(new Error('连接失败，请重试'));
+      if (eventSource === es && es.readyState === openState) resolve();
+      else {
+        if (eventSource === es && es.readyState === closedState) eventSource = null;
+        reject(new Error('连接失败，请重试'));
+      }
     };
     const timeout = window.setTimeout(finish, 8000);
     es.addEventListener('open', finish);
@@ -655,6 +722,7 @@ function finishMatch(id: string, summary?: MatchFinishSummary) {
       scoreText: `${summary.p1Score} : ${summary.p2Score}`,
       opponentName: cur.mySlot === 0 ? cur.p2.name : cur.p1.name,
       ratingDelta: cur.mySlot === 0 ? summary.ratingDelta.p1 : summary.ratingDelta.p2,
+      ranked: summary.ranked ?? (summary.mode !== 'room'),
       finishReason: summary.finishReason,
     };
   }
@@ -897,7 +965,8 @@ onUnmounted(() => {
           <span class="tabular-nums">{{ lastMatchSummary.scoreText }}</span>
           <span class="text-[var(--ds-color-text-3)]">对手：{{ lastMatchSummary.opponentName }}</span>
           <span class="font-semibold tabular-nums">
-            积分 {{ lastMatchSummary.ratingDelta >= 0 ? `+${lastMatchSummary.ratingDelta}` : lastMatchSummary.ratingDelta }}
+            <template v-if="!lastMatchSummary.ranked && lastMatchSummary.ratingDelta === 0">不计排位分</template>
+            <template v-else>积分 {{ lastMatchSummary.ratingDelta >= 0 ? `+${lastMatchSummary.ratingDelta}` : lastMatchSummary.ratingDelta }}</template>
           </span>
         </div>
         <button type="button" class="ds-btn ds-btn--sm" @click="lastMatchSummary = null">关闭</button>

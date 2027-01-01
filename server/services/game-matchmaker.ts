@@ -8,6 +8,9 @@
 import {
   GAME_VERSUS_RACE_COUNT,
   GAME_VERSUS_WIN_SCORE,
+  getVersusLevelSpec,
+  isPointNearVersusGoal,
+  type GameMatchMode,
   type GameMatchSignal,
   type GameMatchState,
   type GameMatchStatus,
@@ -23,8 +26,26 @@ export interface MatchPlayerInfo {
   rating: number;
 }
 
+export interface RoundRelayTrack {
+  frames: number;
+  sawMoved: boolean;
+  sawNearGoal: boolean;
+  lastX?: number;
+  lastY?: number;
+}
+
+export interface PendingRoundClaim {
+  round: number;
+  winnerSlot: 0 | 1;
+  x: number;
+  y: number;
+  claimedAt: number;
+  disputed: boolean;
+}
+
 export interface ActiveMatch {
   id: string;
+  mode: GameMatchMode;
   p1: MatchPlayerInfo;
   p2: MatchPlayerInfo;
   scores: { p1: number; p2: number };
@@ -34,6 +55,9 @@ export interface ActiveMatch {
   relaySeq: [number, number];
   relayOffset: [number, number];
   relaySender: [string | undefined, string | undefined];
+  roundRelay: [RoundRelayTrack, RoundRelayTrack];
+  roundConfirmedByOpponent: [boolean, boolean];
+  pendingClaim?: PendingRoundClaim;
   deck: number[];
   status: 'active' | 'settling' | 'finished';
   createdAt: number;
@@ -51,6 +75,7 @@ export type OnMatchFinishFn = (
 ) => Promise<{
   ratingDelta: { p1: number; p2: number };
   newRating: { p1: number; p2: number };
+  ranked?: boolean;
 }>;
 
 interface StreamClient {
@@ -79,7 +104,12 @@ const QUEUE_TTL_MS = 60_000;
 const DISCONNECT_GRACE_MS = 12_000;
 const DISCONNECT_RETRY_MS = 30_000;
 const MAX_STREAMS_PER_USER = 3;
-const MIN_ROUND_DURATION_MS = 1500;
+const MIN_ROUND_DURATION_MS = 2200;
+export const MIN_RANKED_FORFEIT_DURATION_MS = 15_000;
+
+function createEmptyRelayTrack(): RoundRelayTrack {
+  return { frames: 0, sawMoved: false, sawNearGoal: false };
+}
 
 function buildShuffledDeck(): number[] {
   const deck = Array.from({ length: GAME_VERSUS_RACE_COUNT }, (_, i) => i);
@@ -134,7 +164,7 @@ export function computeEloUpdate(
 
 export class GameMatchmaker {
   private readonly now: () => number;
-  private readonly minRoundDurationMs: number;
+  private readonly minRoundDurationMsOverride: number | undefined;
   private readonly turnUrls: string[];
   private readonly turnUsername: string;
   private readonly turnCredential: string;
@@ -160,7 +190,7 @@ export class GameMatchmaker {
     this.turnUsername = resolvedOpts.turnUsername ?? '';
     this.turnCredential = resolvedOpts.turnCredential ?? '';
     this.now = resolvedOpts.now ?? (() => Date.now());
-    this.minRoundDurationMs = resolvedOpts.minRoundDurationMs ?? MIN_ROUND_DURATION_MS;
+    this.minRoundDurationMsOverride = resolvedOpts.minRoundDurationMs;
   }
 
   private readonly streams = new Map<string, Set<StreamClient>>();
@@ -219,6 +249,7 @@ export class GameMatchmaker {
     const mySlot: 0 | 1 = match.p1.userId === userId ? 0 : 1;
     return {
       matchId: match.id,
+      mode: match.mode,
       mySlot,
       p1: match.p1,
       p2: match.p2,
@@ -443,12 +474,13 @@ export class GameMatchmaker {
     }
   }
 
-  private createActiveMatch(p1: MatchPlayerInfo, p2: MatchPlayerInfo): ActiveMatch {
+  private createActiveMatch(p1: MatchPlayerInfo, p2: MatchPlayerInfo, mode: GameMatchMode): ActiveMatch {
     const deck = buildShuffledDeck();
     const levelIdx = drawNextLevel(deck);
     const now = this.now();
     const match: ActiveMatch = {
       id: randomId('ldm'),
+      mode,
       p1,
       p2,
       scores: { p1: 0, p2: 0 },
@@ -458,6 +490,8 @@ export class GameMatchmaker {
       relaySeq: [-1, -1],
       relayOffset: [0, 0],
       relaySender: [this.latestStream(p1.userId)?.relayId, this.latestStream(p2.userId)?.relayId],
+      roundRelay: [createEmptyRelayTrack(), createEmptyRelayTrack()],
+      roundConfirmedByOpponent: [false, false],
       deck,
       status: 'active',
       createdAt: now,
@@ -506,7 +540,7 @@ export class GameMatchmaker {
     }
 
     if (opponentEntry) {
-      const match = this.createActiveMatch(opponentEntry.player, player);
+      const match = this.createActiveMatch(opponentEntry.player, player, 'queue');
       return {
         status: 'matched',
         match: this.serializeMatchForUser(match, player.userId),
@@ -522,11 +556,14 @@ export class GameMatchmaker {
     this.removeUserFromWaiting(userId);
   }
 
-  createRoom(player: MatchPlayerInfo): { code: string } | { error: string } {
+  createRoom(player: MatchPlayerInfo): { code: string } | { error: string; status: 400 | 409 } {
     this.cleanupStale();
+    if (!this.streams.has(player.userId)) {
+      return { error: '请先连接对战服务', status: 409 };
+    }
     const existingMatchId = this.userToMatch.get(player.userId);
     if (existingMatchId && this.matches.has(existingMatchId)) {
-      return { error: '你当前已在一场对局中' };
+      return { error: '你当前已在一场对局中', status: 409 };
     }
     this.removeUserFromWaiting(player.userId);
     const code = generateRoomCode(this.rooms);
@@ -538,26 +575,36 @@ export class GameMatchmaker {
   joinRoom(
     player: MatchPlayerInfo,
     rawCode: string
-  ): { match: ReturnType<GameMatchmaker['serializeMatchForUser']> } | { error: string } {
+  ): { match: ReturnType<GameMatchmaker['serializeMatchForUser']> } | { error: string; status: 400 | 409 } {
     this.cleanupStale();
+    if (!this.streams.has(player.userId)) {
+      return { error: '请先连接对战服务', status: 409 };
+    }
     const code = rawCode.trim().toUpperCase();
     const room = this.rooms.get(code);
     if (!room) {
-      return { error: '房间不存在或已过期' };
+      return { error: '房间不存在或已过期', status: 400 };
+    }
+    if (!this.streams.has(room.host.userId)) {
+      this.rooms.delete(code);
+      if (this.userToRoom.get(room.host.userId) === code) {
+        this.userToRoom.delete(room.host.userId);
+      }
+      return { error: '房主已离线，房间已关闭', status: 409 };
     }
     if (room.host.userId === player.userId) {
-      return { error: '不能加入自己创建的房间' };
+      return { error: '不能加入自己创建的房间', status: 400 };
     }
     const existingMatchId = this.userToMatch.get(player.userId);
     if (existingMatchId && this.matches.has(existingMatchId)) {
-      return { error: '你当前已在一场对局中' };
+      return { error: '你当前已在一场对局中', status: 409 };
     }
 
     this.rooms.delete(code);
     this.userToRoom.delete(room.host.userId);
     this.removeUserFromWaiting(player.userId);
 
-    const match = this.createActiveMatch(room.host, player);
+    const match = this.createActiveMatch(room.host, player, 'room');
     return { match: this.serializeMatchForUser(match, player.userId) };
   }
 
@@ -585,6 +632,18 @@ export class GameMatchmaker {
       match.relaySeq[slot] = sequence;
     }
     match.updatedAt = this.now();
+    // Track server-observed relay trajectory for goal-state verification.
+    const track = match.roundRelay[slot];
+    track.frames += 1;
+    const spawn = getVersusLevelSpec(match.levelIdx).spawns[slot];
+    if (Math.hypot(state.x - spawn.x, state.y - spawn.y) > 20) {
+      track.sawMoved = true;
+    }
+    if (!state.dead && track.sawMoved && isPointNearVersusGoal(match.levelIdx, state.x, state.y, 20)) {
+      track.sawNearGoal = true;
+    }
+    track.lastX = state.x;
+    track.lastY = state.y;
     // Only the latest stream receives high-frequency state. Older tabs are
     // still allowed to receive match lifecycle events, but must not add relay
     // latency or compete with the active tab.
@@ -600,25 +659,19 @@ export class GameMatchmaker {
     return true;
   }
 
-  async claimRoundWin(
-    userId: string,
-    matchId: string,
-    round: number,
-    onMatchFinish: OnMatchFinishFn
-  ): Promise<{ accepted: boolean; finished?: boolean }> {
-    const match = this.matches.get(matchId);
-    if (!match || match.status !== 'active') return { accepted: false };
-    if (match.round !== round) return { accepted: false };
-    const nowMs = this.now();
-    if (this.minRoundDurationMs > 0 && nowMs - match.roundStartedAt < this.minRoundDurationMs) {
-      return { accepted: false };
+  private getRequiredRoundDurationMs(levelIdx: number): number {
+    if (this.minRoundDurationMsOverride !== undefined) {
+      return this.minRoundDurationMsOverride;
     }
+    return Math.max(MIN_ROUND_DURATION_MS, getVersusLevelSpec(levelIdx).minDurationMs);
+  }
 
-    let winnerSlot: 0 | 1;
-    if (match.p1.userId === userId) winnerSlot = 0;
-    else if (match.p2.userId === userId) winnerSlot = 1;
-    else return { accepted: false };
-
+  private async advanceOrSettleRoundWin(
+    match: ActiveMatch,
+    winnerSlot: 0 | 1,
+    nowMs: number,
+    onMatchFinish: OnMatchFinishFn
+  ): Promise<{ accepted: true; finished: boolean }> {
     if (winnerSlot === 0) match.scores.p1 += 1;
     else match.scores.p2 += 1;
     match.updatedAt = nowMs;
@@ -641,6 +694,9 @@ export class GameMatchmaker {
     match.roundSeed = generateRoundSeed();
     match.relaySeq = [-1, -1];
     match.relayOffset = [0, 0];
+    match.roundRelay = [createEmptyRelayTrack(), createEmptyRelayTrack()];
+    match.roundConfirmedByOpponent = [false, false];
+    delete match.pendingClaim;
     const nextRoundPayload = {
       matchId: match.id,
       round: match.round,
@@ -651,6 +707,119 @@ export class GameMatchmaker {
     };
     this.pushToUser(match.p1.userId, 'round_start', nextRoundPayload);
     this.pushToUser(match.p2.userId, 'round_start', nextRoundPayload);
+    return { accepted: true, finished: false };
+  }
+
+  async claimRoundWin(
+    userId: string,
+    matchId: string,
+    round: number,
+    onMatchFinish: OnMatchFinishFn,
+    claimPos?: { x?: number; y?: number }
+  ): Promise<{ accepted: boolean; finished?: boolean; pending?: boolean; disputed?: boolean }> {
+    const match = this.matches.get(matchId);
+    if (!match || match.status !== 'active') return { accepted: false };
+    if (match.round !== round) return { accepted: false };
+    const nowMs = this.now();
+    const requiredMs = this.getRequiredRoundDurationMs(match.levelIdx);
+    if (requiredMs > 0 && nowMs - match.roundStartedAt < requiredMs) {
+      return { accepted: false };
+    }
+
+    let winnerSlot: 0 | 1;
+    if (match.p1.userId === userId) winnerSlot = 0;
+    else if (match.p2.userId === userId) winnerSlot = 1;
+    else return { accepted: false };
+
+    const hasClaimPos =
+      typeof claimPos?.x === 'number' &&
+      Number.isFinite(claimPos.x) &&
+      typeof claimPos?.y === 'number' &&
+      Number.isFinite(claimPos.y);
+    if (hasClaimPos && !isPointNearVersusGoal(match.levelIdx, claimPos.x!, claimPos.y!)) {
+      return { accepted: false };
+    }
+
+    const relayTrack = match.roundRelay[winnerSlot];
+    const corroboratedByRelay = relayTrack.sawNearGoal && relayTrack.sawMoved;
+    const corroboratedByOpponent = match.roundConfirmedByOpponent[winnerSlot];
+
+    if (!corroboratedByRelay && !corroboratedByOpponent) {
+      if (!hasClaimPos) {
+        return { accepted: false };
+      }
+      if (
+        match.pendingClaim &&
+        match.pendingClaim.round === round &&
+        match.pendingClaim.winnerSlot === winnerSlot &&
+        match.pendingClaim.disputed
+      ) {
+        return { accepted: false, disputed: true };
+      }
+      match.pendingClaim = {
+        round,
+        winnerSlot,
+        x: claimPos.x!,
+        y: claimPos.y!,
+        claimedAt: nowMs,
+        disputed: false,
+      };
+      const opponentId = winnerSlot === 0 ? match.p2.userId : match.p1.userId;
+      this.pushToUser(opponentId, 'round_verify', {
+        matchId: match.id,
+        round,
+        winnerSlot,
+        x: claimPos.x!,
+        y: claimPos.y!,
+      });
+      return { accepted: false, pending: true };
+    }
+
+    return this.advanceOrSettleRoundWin(match, winnerSlot, nowMs, onMatchFinish);
+  }
+
+  async confirmRoundWin(
+    userId: string,
+    matchId: string,
+    round: number,
+    winnerSlot: 0 | 1,
+    confirmed: boolean,
+    onMatchFinish: OnMatchFinishFn
+  ): Promise<{ accepted: boolean; finished?: boolean; disputed?: boolean }> {
+    const match = this.matches.get(matchId);
+    if (!match || match.status !== 'active' || match.round !== round) {
+      return { accepted: false };
+    }
+    const opponentId = winnerSlot === 0 ? match.p2.userId : match.p1.userId;
+    if (userId !== opponentId) {
+      return { accepted: false };
+    }
+    if (!confirmed) {
+      if (
+        match.pendingClaim &&
+        match.pendingClaim.round === round &&
+        match.pendingClaim.winnerSlot === winnerSlot
+      ) {
+        match.pendingClaim.disputed = true;
+      }
+      return { accepted: false, disputed: true };
+    }
+
+    match.roundConfirmedByOpponent[winnerSlot] = true;
+    const nowMs = this.now();
+    const claim = match.pendingClaim;
+    if (
+      claim &&
+      claim.round === round &&
+      claim.winnerSlot === winnerSlot &&
+      !claim.disputed &&
+      isPointNearVersusGoal(match.levelIdx, claim.x, claim.y)
+    ) {
+      const requiredMs = this.getRequiredRoundDurationMs(match.levelIdx);
+      if (requiredMs <= 0 || nowMs - match.roundStartedAt >= requiredMs) {
+        return this.advanceOrSettleRoundWin(match, winnerSlot, nowMs, onMatchFinish);
+      }
+    }
     return { accepted: true, finished: false };
   }
 
@@ -697,6 +866,8 @@ export class GameMatchmaker {
 
     const summary: MatchFinishSummary = {
       matchId: match.id,
+      mode: match.mode,
+      ranked: ratingRes.ranked ?? (match.mode === 'queue'),
       p1Score: match.scores.p1,
       p2Score: match.scores.p2,
       winnerSlot,

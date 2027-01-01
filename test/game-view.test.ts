@@ -4,8 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import GameView from '../web/views/game/GameView.vue';
 
 const game = vi.hoisted(() => ({
-  leave: vi.fn(), status: vi.fn(), queue: vi.fn(),
-  start: vi.fn(), finish: vi.fn(), map: vi.fn(),
+  leave: vi.fn(), status: vi.fn(), queue: vi.fn(), confirm: vi.fn(),
+  start: vi.fn(), finish: vi.fn(), map: vi.fn(), observedGoal: vi.fn(() => false),
 }));
 vi.mock('@web/stores/auth', () => ({ useAuthStore: () => ({ currentUid: 'local', isLoggedIn: true }) }));
 vi.mock('@web/stores/site', () => ({ useSiteStore: () => ({ config: { plugins: { game: true } }, notify() {} }) }));
@@ -16,6 +16,8 @@ vi.mock('../web/game-api', () => ({
     getGameLeaderboard: async () => ({ items: [], myStats: null, lobby: { queuedCount: 0, activeMatches: 0 } }),
     getGameProgress: async () => ({ completed: [], keys: [], totalDeaths: 0, playSeconds: 0 }),
     getGameMatchStatus: game.status, leaveGameMatch: game.leave, joinGameQueue: game.queue,
+    cancelGameQueue: async () => ({ cancelled: true }),
+    confirmGameRoundWin: game.confirm,
   },
 }));
 vi.mock('../web/views/game/levelDevilController', () => ({
@@ -24,6 +26,7 @@ vi.mock('../web/views/game/levelDevilController', () => ({
     startOnlineMatch = game.start;
     finishOnlineMatch = game.finish;
     returnToMap = game.map;
+    hasObservedRemoteGoal = game.observedGoal;
     hasLegacySave() { return false; }
     mergeCloudSave(save: unknown) { return save; }
     setOnlineRelayMode() {}
@@ -132,4 +135,97 @@ it('does not reopen a finished match when the matchmaking response was delayed',
   await nextTick();
   expect(game.start).toHaveBeenCalledOnce();
   expect(document.body.textContent).toContain('对局结束');
+});
+
+it('recovers from a CLOSED EventSource error without hanging 8s on subsequent matchmaking (PLG-FE-1)', async () => {
+  const streams: Array<EventTarget & { readyState: number; close: ReturnType<typeof vi.fn> }> = [];
+  vi.stubGlobal('EventSource', class extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    readyState = 1;
+    close = vi.fn(() => { this.readyState = 2; });
+    constructor() {
+      super();
+      streams.push(this);
+    }
+  });
+  app = createApp(GameView);
+  app.mount(document.body.appendChild(document.createElement('main')));
+  await nextTick();
+  await nextTick();
+  expect(streams).toHaveLength(1);
+
+  // Simulate terminal HTTP error transitioning initial EventSource to CLOSED
+  streams[0]!.readyState = 2;
+  streams[0]!.dispatchEvent(new Event('error'));
+  await nextTick();
+
+  // Clicking 在线匹配 should create a brand new EventSource and join immediately
+  game.queue.mockResolvedValueOnce({ status: 'queued', queuedCount: 1 });
+  button('在线匹配').click();
+  await vi.waitFor(() => expect(game.queue).toHaveBeenCalledOnce());
+  expect(streams).toHaveLength(2);
+  expect(button('匹配中… 取消')).toBeTruthy();
+});
+
+it('rejects waitForStream immediately when a newly opened EventSource is already CLOSED (PLG-FE-1)', async () => {
+  vi.useFakeTimers();
+  try {
+    let created = 0;
+    vi.stubGlobal('EventSource', class extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 2;
+      readyState = 2;
+      close() { this.readyState = 2; }
+      constructor() {
+        super();
+        created++;
+      }
+    });
+    app = createApp(GameView);
+    app.mount(document.body.appendChild(document.createElement('main')));
+    for (let i = 0; i < 4; i++) {
+      await Promise.resolve();
+      await nextTick();
+    }
+    expect(created).toBe(1);
+
+    button('在线匹配').click();
+    for (let i = 0; i < 4; i++) {
+      await Promise.resolve();
+      await nextTick();
+    }
+    // Should replace the dead stream and fail fast without needing 8000ms timer advance
+    expect(created).toBe(2);
+    expect(game.queue).not.toHaveBeenCalled();
+    expect(button('在线匹配').disabled).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('responds to round_verify SSE events using observed remote goal state (PLG-BE-1)', async () => {
+  const emit = await mount();
+  game.confirm.mockResolvedValue({ accepted: true });
+  await emit('match_found', match);
+
+  game.observedGoal.mockReturnValueOnce(false);
+  await emit('round_verify', { matchId: match.matchId, round: 1, winnerSlot: 1 });
+  expect(game.confirm).toHaveBeenLastCalledWith({
+    matchId: match.matchId,
+    round: 1,
+    winnerSlot: 1,
+    confirmed: false,
+  });
+
+  game.observedGoal.mockReturnValueOnce(true);
+  await emit('round_verify', { matchId: match.matchId, round: 1, winnerSlot: 1 });
+  expect(game.confirm).toHaveBeenLastCalledWith({
+    matchId: match.matchId,
+    round: 1,
+    winnerSlot: 1,
+    confirmed: true,
+  });
 });

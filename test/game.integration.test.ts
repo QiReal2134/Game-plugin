@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { createApp } from '@server/app';
+import {
+  GAME_KEY_LEVEL_FIDS,
+  getVersusLevelSpec,
+} from '../shared/game';
 import { GameMatchmaker, computeEloUpdate, type OnMatchFinishFn } from '../server/services/game-matchmaker';
 import { createPgliteDb, type PgliteDbHandle } from '@server/db/client';
-import { users } from '@server/db/schema';
+import { gameLevelDevilStats, users } from '@server/db/schema';
 import { hashPassword } from '@server/services/password';
 import { MemoryKvStore } from '@server/services/cache-kv';
 import { MemoryStorageService } from '@server/services/storage-r2';
@@ -118,7 +123,7 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
 
     const syncA1 = await h.req('/api/game/progress', {
       cookie: cookieA,
-      body: { completed: [0, 1, 2], keys: ['1-1'], totalDeaths: 12, playSeconds: 180 },
+      body: { completed: [0, 1, 2], keys: ['1-1-4'], totalDeaths: 12, playSeconds: 180 },
     });
     expect(syncA1.status).toBe(200);
 
@@ -130,12 +135,12 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     const syncA2Body = (await syncA2.json()) as Envelope<{ completed: number[]; keys: string[] }>;
     expect(syncA2Body.success).toBe(true);
     expect(syncA2Body.data?.completed).toEqual([0, 1, 2, 3]);
-    expect(syncA2Body.data?.keys).toEqual(['1-1']);
+    expect(syncA2Body.data?.keys).toEqual(['1-1-4']);
 
     // Player B finishes 4 levels too, with 1 key, but fewer deaths -> ranks #1
     const syncB = await h.req('/api/game/progress', {
       cookie: cookieB,
-      body: { completed: [0, 1, 2, 3], keys: ['1-1'], totalDeaths: 5, playSeconds: 190 },
+      body: { completed: [0, 1, 2, 3], keys: ['1-1-4'], totalDeaths: 5, playSeconds: 190 },
     });
     expect(syncB.status).toBe(200);
 
@@ -153,14 +158,64 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
 
   it('merges cloud saves when three devices sync at once', async () => {
     const cookie = await h.createAndLoginUser('u_sync', 'sync_user', '同步用户');
-    const results = await Promise.all([1, 2, 3].map(n => h.req('/api/game/progress', {
-      cookie, body: { completed: [n], keys: ['key' + n], totalDeaths: n, playSeconds: 10 - n },
+    const sampleKeys = ['1-1-4', '1-4-5', '1-7-5'] as const;
+    const results = await Promise.all([1, 2, 3].map((n, idx) => h.req('/api/game/progress', {
+      cookie, body: { completed: [n], keys: [sampleKeys[idx]], totalDeaths: n, playSeconds: 10 - n },
     })));
     expect(results.map(res => res.status)).toEqual([200, 200, 200]);
     const progress = await h.req('/api/game/progress', { cookie });
     expect((await progress.json()).data).toMatchObject({
-      completed: [1, 2, 3], keys: ['key1', 'key2', 'key3'], totalDeaths: 3, playSeconds: 9,
+      completed: [1, 2, 3], keys: ['1-1-4', '1-4-5', '1-7-5'], totalDeaths: 3, playSeconds: 9,
     });
+  });
+
+  it('rejects unknown/excess key IDs and filters legacy invalid keys on merge (PLG-BE-3)', async () => {
+    const cookie = await h.createAndLoginUser('u_keys', 'keys_user', '钥匙玩家');
+    const badRes = await h.req('/api/game/progress', {
+      cookie,
+      body: { completed: [0], keys: ['fake-key-1'], totalDeaths: 0, playSeconds: 10 },
+    });
+    expect(badRes.status).toBe(400);
+
+    const tooManyRes = await h.req('/api/game/progress', {
+      cookie,
+      body: {
+        completed: [0],
+        keys: [...GAME_KEY_LEVEL_FIDS, '1-1-4'],
+        totalDeaths: 0,
+        playSeconds: 10,
+      },
+    });
+    expect(tooManyRes.status).toBe(400);
+
+    // Seed dirty legacy keys directly into DB and confirm GET + POST merge strip them
+    await h.dbHandle.db.insert(gameLevelDevilStats).values({
+      userId: 'u_keys',
+      completedLevelsJson: [0],
+      completedCount: 1,
+      collectedKeysJson: ['1-1-4', 'bogus-1', 'bogus-2', '9-9-9'],
+      keysCount: 4,
+    });
+    const readRes = await h.req('/api/game/progress', { cookie });
+    expect((await readRes.json()).data.keys).toEqual(['1-1-4']);
+
+    const mergeRes = await h.req('/api/game/progress', {
+      cookie,
+      body: { completed: [1], keys: ['1-4-5'], totalDeaths: 1, playSeconds: 20 },
+    });
+    expect(mergeRes.status).toBe(200);
+    expect((await mergeRes.json()).data).toMatchObject({
+      keys: ['1-1-4', '1-4-5'],
+      keysCount: 2,
+    });
+
+    // All 15 real keys are accepted and capped at 15
+    const all15Res = await h.req('/api/game/progress', {
+      cookie,
+      body: { completed: [0, 1], keys: [...GAME_KEY_LEVEL_FIDS], totalDeaths: 1, playSeconds: 30 },
+    });
+    expect(all15Res.status).toBe(200);
+    expect((await all15Res.json()).data.keysCount).toBe(15);
   });
 
   it('rolls back both ratings on a failed match record and permits a single retry', async () => {
@@ -179,6 +234,7 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     expect((await leave()).status).toBe(500);
     expect(await status(host)).toEqual({ status: 'active', matchId });
     await h.dbHandle.client.exec('ALTER TABLE game_level_devil_matches DROP CONSTRAINT test_failure');
+    h.advanceMs(16_000);
     for (const cookie of [host, guest]) {
       const progress = await h.req('/api/game/progress', { cookie });
       expect((await progress.json()).data).toMatchObject({ versusWins: 0, versusLosses: 0, versusRating: 1000 });
@@ -206,12 +262,14 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     const q2 = await h.req('/api/game/match/queue', { cookie: cookie2, body: {} });
     const q2Body = (await q2.json()) as Envelope<{
       status: string;
-      match?: { matchId: string; mySlot: number; round: number };
+      match?: { matchId: string; mode: string; mySlot: number; round: number; levelIdx: number };
     }>;
     expect(q2Body.data?.status).toBe('matched');
-    const matchId = q2Body.data?.match?.matchId;
+    expect(q2Body.data?.match?.mode).toBe('queue');
+    const matchId = q2Body.data?.match?.matchId!;
     expect(matchId).toBeTruthy();
     expect(q2Body.data?.match?.mySlot).toBe(1);
+    let currentLevelIdx = q2Body.data!.match!.levelIdx;
 
     // Member state sync succeeds; non-member state sync is rejected
     const syncMember = await h.req('/api/game/match/sync', {
@@ -248,23 +306,65 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     });
     expect(((await syncOutsider.json()) as Envelope<{ ok: boolean }>).data?.ok).toBe(false);
 
-    // P1 wins 5 rounds (5:1)
+    // P1 wins 5 rounds (5:1) via verified goal-state relay
     for (let round = 1; round <= 6; round += 1) {
       const winnerCookie = round === 2 ? cookie2 : cookie1;
+      const spec = getVersusLevelSpec(currentLevelIdx);
+      const door = spec.doors[0]!;
+      const goalX = door.cx - 5;
+      const goalY = door.cy - 6;
+
       // Instant claim before minimum round duration is rejected
       const tooFastRes = await h.req('/api/game/match/round-win', {
         cookie: winnerCookie,
-        body: { matchId, round },
+        body: { matchId, round, x: goalX, y: goalY },
       });
       expect(((await tooFastRes.json()) as Envelope<{ accepted: boolean }>).data?.accepted).toBe(false);
-      h.advanceMs(2000);
-      const winRes = await h.req('/api/game/match/round-win', {
+
+      h.advanceMs(Math.max(4000, spec.minDurationMs + 200));
+
+      // Blind claim without reaching goal via relay or opponent confirmation is NOT accepted
+      const blindRes = await h.req('/api/game/match/round-win', {
         cookie: winnerCookie,
         body: { matchId, round },
+      });
+      expect(((await blindRes.json()) as Envelope<{ accepted: boolean }>).data?.accepted).toBe(false);
+
+      // Relay player reaching goal door, then claim round win
+      const relayGoal = await h.req('/api/game/match/sync', {
+        cookie: winnerCookie,
+        body: {
+          matchId,
+          round,
+          x: goalX,
+          y: goalY,
+          vx: 10,
+          vy: 0,
+          facing: 1,
+          dead: false,
+          respawnDelay: 0,
+          inputs: { left: false, right: true, jump: false, down: false },
+        },
+      });
+      expect(((await relayGoal.json()) as Envelope<{ ok: boolean }>).data?.ok).toBe(true);
+
+      const winRes = await h.req('/api/game/match/round-win', {
+        cookie: winnerCookie,
+        body: { matchId, round, x: goalX, y: goalY },
       });
       const winBody = (await winRes.json()) as Envelope<{ accepted: boolean; finished?: boolean }>;
       expect(winBody.data?.accepted).toBe(true);
       expect(Boolean(winBody.data?.finished)).toBe(round === 6);
+
+      if (round < 6) {
+        // Read next levelIdx via reconnect stream snapshot or queue status
+        const nextStream = await h.req('/api/game/match/stream', { cookie: cookie1 });
+        const reader = nextStream.body!.getReader();
+        const snap = new TextDecoder().decode((await reader.read()).value);
+        const matchData = JSON.parse(snap.split('data: ')[1]!) as { levelIdx: number };
+        currentLevelIdx = matchData.levelIdx;
+        await reader.cancel();
+      }
     }
 
     // Verify versus leaderboard & recent match history
@@ -289,31 +389,79 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     expect(lobby.data?.recentMatches[0]?.winnerUserId).toBe('u_vs_1');
   });
 
-  it('supports friend room create, join, and forfeit settlement', async () => {
+  it('supports friend room create, join, and unranked forfeit settlement while requiring SSE streams (PLG-BE-1 & PLG-BE-2)', async () => {
     const cookie1 = await h.createAndLoginUser('u_rm_1', 'room_host', '房主');
     const cookie2 = await h.createAndLoginUser('u_rm_2', 'room_guest', '挑战者');
 
+    // Offline room create is rejected (PLG-BE-2)
+    const offlineCreate = await h.req('/api/game/match/room', { cookie: cookie1, body: {} });
+    expect(offlineCreate.status).toBe(409);
+
+    // Host connects and creates room
+    const hostStream = await h.req('/api/game/match/stream', { cookie: cookie1 });
+    expect(hostStream.status).toBe(200);
     const createRes = await h.req('/api/game/match/room', { cookie: cookie1, body: {} });
     const created = (await createRes.json()) as Envelope<{ code: string }>;
     expect(created.success).toBe(true);
     const code = created.data?.code ?? '';
     expect(code).toMatch(/^[A-Z0-9]{6}$/);
 
-    const joinRes = await h.req('/api/game/match/room/join', {
+    // Offline guest cannot join (PLG-BE-2)
+    const offlineJoin = await h.req('/api/game/match/room/join', {
       cookie: cookie2,
       body: { code },
     });
-    const joined = (await joinRes.json()) as Envelope<{ match: { matchId: string } }>;
+    expect(offlineJoin.status).toBe(409);
+
+    // Host disconnects while room is waiting -> online guest join evicts stale room with 409 (PLG-BE-2)
+    await hostStream.body?.cancel();
+    await h.connect(cookie2);
+    const staleJoin = await h.req('/api/game/match/room/join', {
+      cookie: cookie2,
+      body: { code },
+    });
+    expect(staleJoin.status).toBe(409);
+    expect((await (await h.req('/api/game/match/status', { cookie: cookie1 })).json()).data).toEqual({
+      status: 'idle',
+      matchId: null,
+    });
+
+    // Reconnect host, recreate room, join while both are online
+    await h.connect(cookie1);
+    const createRes2 = await h.req('/api/game/match/room', { cookie: cookie1, body: {} });
+    const code2 = ((await createRes2.json()) as Envelope<{ code: string }>).data!.code;
+
+    const joinRes = await h.req('/api/game/match/room/join', {
+      cookie: cookie2,
+      body: { code: code2 },
+    });
+    const joined = (await joinRes.json()) as Envelope<{ match: { matchId: string; mode: string } }>;
     expect(joined.success).toBe(true);
+    expect(joined.data?.match.mode).toBe('room');
     const matchId = joined.data?.match.matchId;
     expect(matchId).toBeTruthy();
 
-    // Host forfeits -> guest wins
+    // Host forfeits -> guest wins match history, but ranked Elo/wins/losses stay untouched (PLG-BE-1)
+    h.advanceMs(20_000);
     const leaveRes = await h.req('/api/game/match/leave', {
       cookie: cookie1,
       body: { matchId },
     });
-    expect(((await leaveRes.json()) as Envelope<{ forfeited: boolean }>).data?.forfeited).toBe(true);
+    const leaveBody = (await leaveRes.json()) as Envelope<{
+      forfeited: boolean;
+      summary: { mode: string; ranked: boolean; ratingDelta: { p1: number; p2: number } };
+    }>;
+    expect(leaveBody.data?.forfeited).toBe(true);
+    expect(leaveBody.data?.summary).toMatchObject({
+      mode: 'room',
+      ranked: false,
+      ratingDelta: { p1: 0, p2: 0 },
+    });
+
+    for (const cookie of [cookie1, cookie2]) {
+      const prog = (await (await h.req('/api/game/progress', { cookie })).json()).data;
+      expect(prog).toMatchObject({ versusWins: 0, versusLosses: 0, versusRating: 1000 });
+    }
 
     const lobbyRes = await h.req('/api/game/lobby');
     const lobby = (await lobbyRes.json()) as Envelope<{
@@ -321,6 +469,132 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     }>;
     expect(lobby.data?.recentMatches[0]?.winnerUserId).toBe('u_rm_2');
     expect(lobby.data?.recentMatches[0]?.finishReason).toBe('forfeit');
+  });
+
+  it('prevents instant-forfeit Elo farming in ranked queue and validates P2P dual-client round claims (PLG-BE-1)', async () => {
+    const c1 = await h.createAndLoginUser('u_ac_1', 'ac_p1', '玩家一');
+    const c2 = await h.createAndLoginUser('u_ac_2', 'ac_p2', '玩家二');
+
+    const s1 = await h.req('/api/game/match/stream', { cookie: c1 });
+    const s2 = await h.req('/api/game/match/stream', { cookie: c2 });
+    const r1 = s1.body!.getReader();
+    const r2 = s2.body!.getReader();
+    const dec = new TextDecoder();
+    const readEvt = async (reader: ReadableStreamDefaultReader<Uint8Array>) => dec.decode((await reader.read()).value);
+    await readEvt(r1);
+    await readEvt(r2);
+
+    // 1. Instant ranked forfeit (< 15s, 0 rounds): winner gains 0 Elo / 0 wins; forfeiter is penalized
+    await h.req('/api/game/match/queue', { cookie: c1, body: {} });
+    const m1Res = await h.req('/api/game/match/queue', { cookie: c2, body: {} });
+    const m1 = (await m1Res.json()).data.match as { matchId: string };
+    await readEvt(r1);
+    await readEvt(r2);
+
+    h.advanceMs(2_000);
+    const earlyLeave = await (await h.req('/api/game/match/leave', { cookie: c1, body: { matchId: m1.matchId } })).json();
+    expect(earlyLeave.data.forfeited).toBe(true);
+    expect(earlyLeave.data.summary.ranked).toBe(false);
+    expect(earlyLeave.data.summary.ratingDelta.p2).toBe(0);
+    expect(earlyLeave.data.summary.ratingDelta.p1).toBeLessThan(0);
+    await readEvt(r1);
+    await readEvt(r2);
+
+    const p2Prog = (await (await h.req('/api/game/progress', { cookie: c2 })).json()).data;
+    expect(p2Prog).toMatchObject({ versusWins: 0, versusRating: 1000 });
+    const p1Prog = (await (await h.req('/api/game/progress', { cookie: c1 })).json()).data;
+    expect(p1Prog.versusLosses).toBe(1);
+    expect(p1Prog.versusRating).toBeLessThan(1000);
+
+    // 2. P2P-style dual-client round verification: disputed claim rejected, confirmed claim accepted
+    await h.req('/api/game/match/queue', { cookie: c1, body: {} });
+    const m2Res = await h.req('/api/game/match/queue', { cookie: c2, body: {} });
+    const m2 = (await m2Res.json()).data.match as { matchId: string; levelIdx: number };
+    await readEvt(r1);
+    await readEvt(r2);
+
+    const spec = getVersusLevelSpec(m2.levelIdx);
+    const door = spec.doors[0]!;
+    const goalX = door.cx - 5;
+    const goalY = door.cy - 6;
+    h.advanceMs(spec.minDurationMs + 500);
+
+    // Forged spawn coords rejected outright
+    const spawnClaim = await (await h.req('/api/game/match/round-win', {
+      cookie: c1,
+      body: { matchId: m2.matchId, round: 1, x: spec.spawns[0].x, y: spec.spawns[0].y },
+    })).json();
+    expect(spawnClaim.data.accepted).toBe(false);
+
+    // Forged door coords without relay triggers round_verify to opponent
+    const spoofClaim = await (await h.req('/api/game/match/round-win', {
+      cookie: c1,
+      body: { matchId: m2.matchId, round: 1, x: goalX, y: goalY },
+    })).json();
+    expect(spoofClaim.data).toMatchObject({ accepted: false, pending: true });
+    const verifyEvt = await readEvt(r2);
+    expect(verifyEvt).toContain('event: round_verify');
+
+    // Opponent disputes because cheater never moved -> rejected!
+    const disputeRes = await (await h.req('/api/game/match/round-confirm', {
+      cookie: c2,
+      body: { matchId: m2.matchId, round: 1, winnerSlot: 0, confirmed: false },
+    })).json();
+    expect(disputeRes.data).toMatchObject({ accepted: false, disputed: true });
+    const retryAfterDispute = await (await h.req('/api/game/match/round-win', {
+      cookie: c1,
+      body: { matchId: m2.matchId, round: 1, x: goalX, y: goalY },
+    })).json();
+    expect(retryAfterDispute.data).toMatchObject({ accepted: false, disputed: true });
+
+    // Legitimate P2P win by P2: P2 claims goal, P1 confirms -> round advances immediately!
+    const p2Claim = await (await h.req('/api/game/match/round-win', {
+      cookie: c2,
+      body: { matchId: m2.matchId, round: 1, x: goalX, y: goalY },
+    })).json();
+    expect(p2Claim.data).toMatchObject({ accepted: false, pending: true });
+    expect(await readEvt(r1)).toContain('event: round_verify');
+
+    // Self-confirmation by P2 is ignored
+    const selfConfirm = await (await h.req('/api/game/match/round-confirm', {
+      cookie: c2,
+      body: { matchId: m2.matchId, round: 1, winnerSlot: 1, confirmed: true },
+    })).json();
+    expect(selfConfirm.data.accepted).toBe(false);
+
+    // Opponent P1 confirms -> round 2 begins immediately
+    const confirmRes = await (await h.req('/api/game/match/round-confirm', {
+      cookie: c1,
+      body: { matchId: m2.matchId, round: 1, winnerSlot: 1, confirmed: true },
+    })).json();
+    expect(confirmRes.data).toEqual({ accepted: true, finished: false });
+    expect(await readEvt(r1)).toContain('event: round_start');
+    expect(await readEvt(r2)).toContain('event: round_start');
+
+    await r1.cancel();
+    await r2.cancel();
+  });
+
+  it('masks actively banned players in GET /api/game/lobby recentMatches while preserving expired timed bans (PLG-BE-7)', async () => {
+    const cBanned = await h.createAndLoginUser('u_ban_1', 'ban_active', '违规昵称');
+    const cExpired = await h.createAndLoginUser('u_ban_2', 'ban_expired', '已解封玩家');
+    await h.connect(cBanned, cExpired);
+
+    const roomCode = (await (await h.req('/api/game/match/room', { cookie: cBanned, body: {} })).json()).data.code;
+    const matchId = (await (await h.req('/api/game/match/room/join', { cookie: cExpired, body: { code: roomCode } })).json()).data.match.matchId;
+    await h.req('/api/game/match/leave', { cookie: cBanned, body: { matchId } });
+
+    await h.dbHandle.db.update(users).set({ isBanned: true, bannedUntil: null }).where(eq(users.id, 'u_ban_1'));
+    await h.dbHandle.db
+      .update(users)
+      .set({ isBanned: true, bannedUntil: new Date(Date.now() - 60_000) })
+      .where(eq(users.id, 'u_ban_2'));
+
+    const lobby = (await (await h.req('/api/game/lobby')).json()).data as {
+      recentMatches: Array<{ p1Name: string; p2Name: string }>;
+    };
+    expect(lobby.recentMatches[0]?.p1Name).toBe('用户');
+    expect(lobby.recentMatches[0]?.p2Name).toBe('已解封玩家');
   });
 
   it('streams SSE match_found, peer_state, and round_start events without ETag buffering deadlock', async () => {
@@ -353,8 +627,9 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     // 2. P1 queues, P2 queues -> P1 immediately receives match_found via SSE
     await h.req('/api/game/match/queue', { cookie: cookie1, body: {} });
     const q2Res = await h.req('/api/game/match/queue', { cookie: cookie2, body: {} });
-    const q2Body = (await q2Res.json()) as Envelope<{ match: { matchId: string } }>;
+    const q2Body = (await q2Res.json()) as Envelope<{ match: { matchId: string; levelIdx: number } }>;
     const matchId = q2Body.data!.match.matchId;
+    const levelIdx = q2Body.data!.match.levelIdx;
 
     const p1Matched = await readChunk(reader1);
     expect(p1Matched).toContain('event: match_found');
@@ -365,13 +640,15 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     expect(p2Matched).toContain(matchId);
 
     // 3. P1 syncs position -> P2 immediately receives peer_state via SSE
+    const spec = getVersusLevelSpec(levelIdx);
+    const door = spec.doors[0]!;
     await h.req('/api/game/match/sync', {
       cookie: cookie1,
       body: {
         matchId,
         round: 1,
-        x: 123.5,
-        y: 210,
+        x: door.cx - 5,
+        y: door.cy - 6,
         vx: 80,
         vy: -120,
         facing: 1,
@@ -382,13 +659,13 @@ describe('Game (Level Devil) leaderboard & online 2P matchmaking APIs', () => {
     });
     const peerChunk = await readChunk(reader2);
     expect(peerChunk).toContain('event: peer_state');
-    expect(peerChunk).toContain('"x":123.5');
+    expect(peerChunk).toContain(`"x":${door.cx - 5}`);
 
     // 4. P1 wins round 1 -> both receive round_start via SSE
-    h.advanceMs(2000);
+    h.advanceMs(Math.max(4000, spec.minDurationMs + 200));
     await h.req('/api/game/match/round-win', {
       cookie: cookie1,
-      body: { matchId, round: 1 },
+      body: { matchId, round: 1, x: door.cx - 5, y: door.cy - 6 },
     });
     expect(await readChunk(reader1)).toContain('event: round_start');
     expect(await readChunk(reader2)).toContain('event: round_start');
@@ -509,7 +786,8 @@ it('holds players during settlement and restores the round after a failed score 
   const b = { ...a, userId: 'b', name: 'B' };
   for (const player of [a, b]) matches.registerStream(player.userId, () => {}, async () => computeEloUpdate(1000, 1000, 0));
   matches.enqueue(a);
-  const id = matches.enqueue(b).match!.matchId;
+  const firstMatch = matches.enqueue(b).match!;
+  const id = firstMatch.matchId;
   const scores: number[] = [];
   let reject!: (error: Error) => void;
   const finish: OnMatchFinishFn = async (match, slot) => {
@@ -517,7 +795,11 @@ it('holds players during settlement and restores the round after a failed score 
     if (scores.length === 1) return new Promise((_, fail) => { reject = fail; });
     return computeEloUpdate(1000, 1000, slot);
   };
-  for (let i = 1; i <= 4; i++) await matches.claimRoundWin('a', id, i, finish);
+  for (let i = 1; i <= 4; i++) {
+    await matches.confirmRoundWin('b', id, i, 0, true, finish);
+    await matches.claimRoundWin('a', id, i, finish);
+  }
+  await matches.confirmRoundWin('b', id, 5, 0, true, finish);
   const pending = matches.claimRoundWin('a', id, 5, finish);
   expect(matches.getMatchStatus('a')).toEqual({ status: 'settling', matchId: id });
   expect(matches.getMatchStatus('another')).toEqual({ status: 'idle', matchId: null });
@@ -552,6 +834,7 @@ it('delivers identical deterministic round seeds to both players across match_fo
   expect(typeof foundA.seed).toBe('number');
   expect(foundA.seed).toBe(foundB.seed);
 
+  await matches.confirmRoundWin('a', joined.matchId, 1, 1, true, finish);
   await matches.claimRoundWin('b', joined.matchId, 1, finish);
   const r2A = events.a!.find((e) => e.event === 'round_start')!.data;
   const r2B = events.b!.find((e) => e.event === 'round_start')!.data;

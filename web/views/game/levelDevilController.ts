@@ -2,7 +2,7 @@
    Level Devil Canvas Controller · 并行极速启动 + 章节按需懒加载 + 在线双人同步
    ========================================================================== */
 
-import type { GameMatchState } from '../../../shared/game';
+import { getVersusLevelSpec, isPointNearVersusGoal, type GameMatchState } from '../../../shared/game';
 
 import { appendProgress, readProgress } from './progressStore';
 
@@ -47,7 +47,7 @@ export interface LevelDevilControllerCallbacks {
   onStateChange?: (state: ControllerStateSnapshot) => void;
   onProgressMilestone?: (save: LevelDevilSave) => void;
   onOnlineStateEmit?: (payload: GameMatchState) => void;
-  onOnlineRoundWin?: (matchId: string, round: number) => void;
+  onOnlineRoundWin?: (matchId: string, round: number, goalPos?: { x: number; y: number }) => void;
   onRequestOnlineMatch?: () => void;
 }
 
@@ -314,6 +314,8 @@ export class LevelDevilController {
   private onlineWinReportedRound = 0;
   private onlineRelayMode = false;
   private remoteSeq = -1;
+  private remoteMovedRound = 0;
+  private remoteGoalObservedRound = 0;
   private remoteTarget: {
     x: number;
     y: number;
@@ -744,6 +746,22 @@ export class LevelDevilController {
   private resetRemoteSmoothing(): void {
     this.remoteTarget = null;
     this.remoteSeq = -1;
+    this.remoteMovedRound = 0;
+    this.remoteGoalObservedRound = 0;
+  }
+
+  /**
+   * Returns whether this client observed the remote opponent move away from
+   * spawn and reach the goal door region during the specified online round.
+   */
+  hasObservedRemoteGoal(matchId: string, round: number): boolean {
+    return (
+      Boolean(this.onlineSession) &&
+      this.onlineSession!.matchId === matchId &&
+      this.onlineSession!.round === round &&
+      this.remoteMovedRound === round &&
+      this.remoteGoalObservedRound === round
+    );
   }
 
   private stepRemotePlayerSmoothing(rawDt: number): void {
@@ -800,7 +818,7 @@ export class LevelDevilController {
   }
 
   applyRemotePeerState(peer: PeerStatePacket): void {
-    if (!this.onlineSession || this.onlineRoundLoaded !== this.onlineSession.round) return;
+    if (!this.onlineSession) return;
     if (peer.matchId !== this.onlineSession.matchId || peer.round !== this.onlineSession.round) return;
     const remoteSlot = this.onlineSession.mySlot === 0 ? 1 : 0;
     if (peer.slot !== remoteSlot) return;
@@ -808,6 +826,22 @@ export class LevelDevilController {
       if (peer.seq <= this.remoteSeq) return;
       this.remoteSeq = peer.seq;
     }
+
+    // Track remote opponent movement & goal proximity even if the local curtain
+    // is still opening so dual-client P2P round verification never false-disputes.
+    const spawn = getVersusLevelSpec(this.onlineSession.levelIdx).spawns[remoteSlot];
+    if (Math.hypot(peer.x - spawn.x, peer.y - spawn.y) > 20) {
+      this.remoteMovedRound = peer.round;
+    }
+    if (
+      !peer.dead &&
+      this.remoteMovedRound === peer.round &&
+      isPointNearVersusGoal(this.onlineSession.levelIdx, peer.x, peer.y, 40)
+    ) {
+      this.remoteGoalObservedRound = peer.round;
+    }
+
+    if (this.onlineRoundLoaded !== this.onlineSession.round) return;
 
     const p = this.engine.players[remoteSlot];
     if (!p) return;
@@ -936,7 +970,9 @@ export class LevelDevilController {
     if (this.onlineSession) {
       if (winnerIdx === this.onlineSession.mySlot && this.onlineWinReportedRound !== this.onlineSession.round) {
         this.onlineWinReportedRound = this.onlineSession.round;
-        this.callbacks.onOnlineRoundWin?.(this.onlineSession.matchId, this.onlineSession.round);
+        const me = this.engine.players[this.onlineSession.mySlot];
+        const goalPos = me ? { x: Math.round(me.x * 100) / 100, y: Math.round(me.y * 100) / 100 } : undefined;
+        this.callbacks.onOnlineRoundWin?.(this.onlineSession.matchId, this.onlineSession.round, goalPos);
       }
       return;
     }

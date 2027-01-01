@@ -3,16 +3,18 @@
    ========================================================================== */
 
 import { Hono } from 'hono';
-import { asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ERROR_CODES } from '../../../shared/constants';
 import { computeNameColor } from '../../../shared/permissions';
 import {
+  GAME_KEY_LEVEL_FID_SET,
   GAME_LEVEL_COUNT,
   gameJoinRoomSchema,
   gameLeaderboardQuerySchema,
   gameMatchLeaveSchema,
   gameMatchPeerRestartSchema,
+  gameMatchRoundConfirmSchema,
   gameMatchRoundWinSchema,
   gameMatchSignalSchema,
   gameMatchStateSyncSchema,
@@ -21,6 +23,7 @@ import {
 import { gameLevelDevilMatches, gameLevelDevilStats, users } from '../../../server/db/schema';
 import {
   GameMatchmaker,
+  MIN_RANKED_FORFEIT_DURATION_MS,
   computeEloUpdate,
   type MatchPlayerInfo,
   type OnMatchFinishFn,
@@ -48,12 +51,34 @@ function sanitizeKeysList(arr: unknown): string[] {
   for (const item of arr) {
     if (typeof item === 'string') {
       const trimmed = item.trim();
-      if (trimmed.length > 0 && trimmed.length <= 32) {
+      if (GAME_KEY_LEVEL_FID_SET.has(trimmed)) {
         set.add(trimmed);
       }
     }
   }
   return [...set].sort();
+}
+
+async function readKvCounterValue(kv: AppDeps['kv'], key: string, nowMs: number): Promise<number> {
+  const raw = await kv.get(key);
+  if (!raw) return 0;
+  const num = Number(raw);
+  if (Number.isFinite(num)) return Math.max(0, num);
+  try {
+    const parsed = JSON.parse(raw) as { __kvCounter?: number; count?: number; expiresAt?: number };
+    if (
+      parsed &&
+      parsed.__kvCounter === 1 &&
+      typeof parsed.count === 'number' &&
+      Number.isFinite(parsed.count) &&
+      (typeof parsed.expiresAt !== 'number' || parsed.expiresAt > nowMs)
+    ) {
+      return Math.max(0, parsed.count);
+    }
+  } catch {
+    /* ignore malformed counter envelope */
+  }
+  return 0;
 }
 
 export function createGameRoutes(deps: AppDeps) {
@@ -111,14 +136,103 @@ export function createGameRoutes(deps: AppDeps) {
     return new Map(rows.map(row => [row.userId, row]));
   }
 
-  const persistMatchFinish: OnMatchFinishFn = (match, winnerSlot, finishReason) =>
-    deps.db.transaction(async tx => {
-      const ids = [match.p1.userId, match.p2.userId] as const;
+  const persistMatchFinish: OnMatchFinishFn = async (match, winnerSlot, finishReason) => {
+    const nowMs = getNowMs();
+    const ids = [match.p1.userId, match.p2.userId] as const;
+
+    // Private friend rooms never modify ranked versus Elo or win/loss leaderboard stats.
+    if (match.mode === 'room') {
+      return deps.db.transaction(async (tx) => {
+        const rows = await tx
+          .select({
+            userId: gameLevelDevilStats.userId,
+            versusRating: gameLevelDevilStats.versusRating,
+          })
+          .from(gameLevelDevilStats)
+          .where(inArray(gameLevelDevilStats.userId, [...ids]));
+        const ratingMap = new Map(rows.map((r) => [r.userId, r.versusRating]));
+        const r1 = ratingMap.get(ids[0]) ?? 1000;
+        const r2 = ratingMap.get(ids[1]) ?? 1000;
+        await tx.insert(gameLevelDevilMatches).values({
+          id: match.id,
+          p1UserId: ids[0],
+          p2UserId: ids[1],
+          p1Score: match.scores.p1,
+          p2Score: match.scores.p2,
+          winnerUserId: ids[winnerSlot],
+          finishReason,
+        });
+        return {
+          ratingDelta: { p1: 0, p2: 0 },
+          newRating: { p1: r1, p2: r2 },
+          ranked: false,
+        };
+      });
+    }
+
+    const isLeave = finishReason === 'forfeit' || finishReason === 'disconnect';
+    const elapsedMs = Math.max(0, nowMs - match.createdAt);
+    const totalScore = match.scores.p1 + match.scores.p2;
+    const isEarlyLeave = isLeave && elapsedMs < MIN_RANKED_FORFEIT_DURATION_MS && totalScore === 0;
+
+    if (isEarlyLeave) {
+      const loserSlot: 0 | 1 = winnerSlot === 0 ? 1 : 0;
+      const loserId = ids[loserSlot];
+      const earlyAbandonKey = `game_early_abandon:${loserId}`;
+      const priorAbandons = await readKvCounterValue(deps.kv, earlyAbandonKey, nowMs);
+      // Never award Elo/win credit on instant abandons (prevents forfeit farming),
+      // while penalizing explicit early forfeits and repeat early disconnectors.
+      const penalizeLoser = finishReason === 'forfeit' || priorAbandons >= 1;
+
+      const result = await deps.db.transaction(async (tx) => {
+        const stats = await lockStats(tx, [...ids]);
+        const r1 = stats.get(ids[0])!.versusRating;
+        const r2 = stats.get(ids[1])!.versusRating;
+        const elo = computeEloUpdate(r1, r2, winnerSlot);
+        const updatedAt = new Date(nowMs);
+        if (penalizeLoser) {
+          const loserRow = stats.get(loserId)!;
+          const nextLoserRating = loserSlot === 0 ? elo.newRating.p1 : elo.newRating.p2;
+          await tx
+            .update(gameLevelDevilStats)
+            .set({
+              versusLosses: loserRow.versusLosses + 1,
+              versusRating: nextLoserRating,
+              updatedAt,
+            })
+            .where(eq(gameLevelDevilStats.userId, loserId));
+        }
+        await tx.insert(gameLevelDevilMatches).values({
+          id: match.id,
+          p1UserId: ids[0],
+          p2UserId: ids[1],
+          p1Score: match.scores.p1,
+          p2Score: match.scores.p2,
+          winnerUserId: ids[winnerSlot],
+          finishReason,
+        });
+        return {
+          ratingDelta: {
+            p1: penalizeLoser && loserSlot === 0 ? elo.ratingDelta.p1 : 0,
+            p2: penalizeLoser && loserSlot === 1 ? elo.ratingDelta.p2 : 0,
+          },
+          newRating: {
+            p1: penalizeLoser && loserSlot === 0 ? elo.newRating.p1 : r1,
+            p2: penalizeLoser && loserSlot === 1 ? elo.newRating.p2 : r2,
+          },
+          ranked: false,
+        };
+      });
+      await deps.kv.incrWithTtl(earlyAbandonKey, 1800, 1).catch(() => {});
+      return result;
+    }
+
+    return deps.db.transaction(async (tx) => {
       const stats = await lockStats(tx, [...ids]);
       const elo = computeEloUpdate(
         stats.get(ids[0])!.versusRating, stats.get(ids[1])!.versusRating, winnerSlot
       );
-      const updatedAt = new Date();
+      const updatedAt = new Date(nowMs);
       for (const slot of [0, 1] as const) {
         const userId = ids[slot];
         const row = stats.get(userId)!;
@@ -138,8 +252,9 @@ export function createGameRoutes(deps: AppDeps) {
         winnerUserId: ids[winnerSlot],
         finishReason,
       });
-      return elo;
+      return { ...elo, ranked: true };
     });
+  };
 
   async function buildPlayerInfo(user: {
     id: string;
@@ -285,10 +400,11 @@ export function createGameRoutes(deps: AppDeps) {
 
       const userMap = new Map<string, { name: string; avatarUrl: string | null }>();
       if (userIds.size > 0) {
+        const now = new Date(getNowMs());
         const userRows = await deps.db
           .select({ id: users.id, name: users.name, avatarUrl: users.avatarUrl })
           .from(users)
-          .where(inArray(users.id, [...userIds]));
+          .where(and(inArray(users.id, [...userIds]), isNotEffectivelyBannedSql(now)));
         for (const u of userRows) {
           userMap.set(u.id, { name: u.name || '用户', avatarUrl: u.avatarUrl ?? null });
         }
@@ -511,7 +627,12 @@ export function createGameRoutes(deps: AppDeps) {
       const player = await buildPlayerInfo(user);
       const res = matchmaker.joinRoom(player, parsed.data.code);
       if ('error' in res) {
-        return fail(c, ERROR_CODES.VALIDATION_ERROR, res.error, 400);
+        return fail(
+          c,
+          res.status === 409 ? ERROR_CODES.CONFLICT : ERROR_CODES.VALIDATION_ERROR,
+          res.error,
+          res.status
+        );
       }
       return ok(c, res);
     })
@@ -574,6 +695,30 @@ export function createGameRoutes(deps: AppDeps) {
         user.id,
         parsed.data.matchId,
         parsed.data.round,
+        persistMatchFinish,
+        parsed.data.x !== undefined && parsed.data.y !== undefined
+          ? { x: parsed.data.x, y: parsed.data.y }
+          : undefined
+      );
+      return ok(c, res);
+    })
+
+    /* 11b. 对手确认/异议单回合到达终点（用于 WebRTC P2P 等双端核验） */
+    .post('/match/round-confirm', async (c) => {
+      const user = c.get('user');
+      if (!user) return fail(c, ERROR_CODES.UNAUTHORIZED, '请先登录', 401);
+      const limited = await enforceLimit(c, 'game_round_confirm', user.id, 30, 60_000);
+      if (limited) return limited;
+
+      const parsed = await parseJsonBody(c, gameMatchRoundConfirmSchema);
+      if (!parsed.ok) return parsed.response;
+
+      const res = await matchmaker.confirmRoundWin(
+        user.id,
+        parsed.data.matchId,
+        parsed.data.round,
+        parsed.data.winnerSlot,
+        parsed.data.confirmed,
         persistMatchFinish
       );
       return ok(c, res);

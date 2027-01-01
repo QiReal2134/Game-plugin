@@ -94,12 +94,14 @@ export const gameApi = {
       queuedCount: number;
       match?: {
         matchId: string;
+        mode?: 'queue' | 'room';
         mySlot: 0 | 1;
         p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
         p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
         scores: { p1: number; p2: number };
         round: number;
         levelIdx: number;
+        seed?: number;
         winScore: number;
       };
     }>('/api/game/match/queue', { method: 'POST', body: {} }),
@@ -114,12 +116,14 @@ export const gameApi = {
     apiRequest<{
       match: {
         matchId: string;
+        mode?: 'queue' | 'room';
         mySlot: 0 | 1;
         p1: { userId: string; name: string; avatarUrl: string | null; rating: number };
         p2: { userId: string; name: string; avatarUrl: string | null; rating: number };
         scores: { p1: number; p2: number };
         round: number;
         levelIdx: number;
+        seed?: number;
         winScore: number;
       };
     }>('/api/game/match/room/join', { method: 'POST', body: { code } }),
@@ -133,11 +137,28 @@ export const gameApi = {
   syncGameMatchState: (payload: GameMatchState) =>
     apiRequest<{ ok: boolean }>('/api/game/match/sync', { method: 'POST', body: payload }),
 
-  claimGameRoundWin: (payload: { matchId: string; round: number }) =>
-    apiRequest<{ accepted: boolean; finished?: boolean }>('/api/game/match/round-win', {
-      method: 'POST',
-      body: payload,
-    }),
+  claimGameRoundWin: (payload: { matchId: string; round: number; x?: number; y?: number }) =>
+    apiRequest<{ accepted: boolean; finished?: boolean; pending?: boolean; disputed?: boolean }>(
+      '/api/game/match/round-win',
+      {
+        method: 'POST',
+        body: payload,
+      }
+    ),
+
+  confirmGameRoundWin: (payload: {
+    matchId: string;
+    round: number;
+    winnerSlot: 0 | 1;
+    confirmed: boolean;
+  }) =>
+    apiRequest<{ accepted: boolean; finished?: boolean; disputed?: boolean }>(
+      '/api/game/match/round-confirm',
+      {
+        method: 'POST',
+        body: payload,
+      }
+    ),
 
   getGameMatchStatus: () =>
     apiRequest<GameMatchStatus>('/api/game/match/status', { fresh: true, timeoutMs: 5000 }),
