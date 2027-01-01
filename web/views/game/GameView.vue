@@ -118,7 +118,8 @@ const lastMatchSummary = ref<{
 } | null>(null);
 
 // Leaderboard & Lobby
-const boardTab = ref<'campaign' | 'versus' | 'recent'>('campaign');
+const boardTabs = { campaign: '单人闯关榜', versus: '双人对战榜', recent: '近期战绩' };
+const boardTab = ref<keyof typeof boardTabs>('campaign');
 const boardLoading = ref(false);
 const boardItems = ref<
   Array<{
@@ -897,14 +898,14 @@ onUnmounted(() => {
     <section class="xl:col-span-2 px-1 flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0 flex flex-col gap-1.5">
         <div class="flex items-center gap-2.5 flex-wrap">
-          <h1 class="text-[1.25rem] font-bold tracking-[-0.02em] flex items-center gap-2">
+          <h1 class="text-xl font-semibold flex items-center gap-2">
             <IconSvg name="gamepad" :size="20" class="text-[var(--ds-color-brand-text)]" />
             <span>LEVEL DEVIL</span>
           </h1>
           <span class="text-sm text-[var(--ds-color-text-3)]">254 关 · 53 世界</span>
           <span class="text-sm text-[var(--ds-color-text-3)]">双人 5 分竞速</span>
         </div>
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.75rem] text-[var(--ds-color-text-3)]">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[0.8125rem] text-[var(--ds-color-text-3)]">
           <span>移动：WASD / 方向键</span>
           <span>跳跃：W / ↑ / 空格</span>
           <template v-if="!activeMatch">
@@ -914,13 +915,13 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="flex items-center gap-2 flex-wrap">
-        <button v-if="!activeMatch" type="button" class="ds-btn ds-btn--sm" @click="returnToMap">返回地图</button>
-        <button v-if="legacyAvailable" type="button" class="ds-btn ds-btn--sm" @click="importLegacy">导入旧存档</button>
-        <button type="button" class="ds-btn ds-btn--sm" @click="toggleMute">
+      <div role="group" aria-label="游戏工具" class="game-tools">
+        <button v-if="!activeMatch" type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="returnToMap">返回地图</button>
+        <button v-if="legacyAvailable" type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="importLegacy">导入旧存档</button>
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="toggleMute">
           {{ gameState.muted ? '取消静音' : '静音' }}
         </button>
-        <button type="button" class="ds-btn ds-btn--sm" @click="toggleFullscreen">
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="toggleFullscreen">
           全屏
         </button>
       </div>
@@ -935,13 +936,13 @@ onUnmounted(() => {
         style="background: var(--ds-color-surface-soft)"
       >
         <div class="flex items-center gap-3 flex-wrap">
-          <span class="font-semibold" style="color: #953e3c">
+          <span class="font-semibold text-[var(--ds-color-text)]">
             P1 {{ activeMatch.p1.name }}{{ activeMatch.mySlot === 0 ? '（我）' : '' }}
           </span>
-          <span class="px-2 py-0.5 rounded font-bold tabular-nums bg-[var(--ds-color-surface)] border border-[var(--ds-color-border)]">
+          <span class="px-2 py-0.5 rounded-[var(--ds-radius-sm)] font-semibold tabular-nums bg-[var(--ds-color-surface)]">
             {{ activeMatch.scores.p1 }} : {{ activeMatch.scores.p2 }}
           </span>
-          <span class="font-semibold" style="color: #563a2b">
+          <span class="font-semibold text-[var(--ds-color-text)]">
             P2 {{ activeMatch.p2.name }}{{ activeMatch.mySlot === 1 ? '（我）' : '' }}
           </span>
           <span class="text-[var(--ds-color-text-3)]">第 {{ activeMatch.round }} 回合 · 先满 {{ activeMatch.winScore }} 分胜</span>
@@ -969,7 +970,7 @@ onUnmounted(() => {
             <template v-else>积分 {{ lastMatchSummary.ratingDelta >= 0 ? `+${lastMatchSummary.ratingDelta}` : lastMatchSummary.ratingDelta }}</template>
           </span>
         </div>
-        <button type="button" class="ds-btn ds-btn--sm" @click="lastMatchSummary = null">关闭</button>
+        <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" @click="lastMatchSummary = null">关闭</button>
       </div>
 
       <!-- Canvas Stage -->
@@ -1019,7 +1020,7 @@ onUnmounted(() => {
 
       <!-- Online 2P Matchmaking Controls -->
       <div class="px-4 py-3.5 sm:px-5 border-t border-[var(--ds-color-border)] flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2 flex-wrap">
+        <div class="game-entry flex items-center gap-2 flex-wrap max-sm:w-full">
           <button
             v-if="matchStatus === 'idle'"
             type="button"
@@ -1040,13 +1041,13 @@ onUnmounted(() => {
             匹配中… 取消
           </button>
           <div v-else-if="matchStatus === 'room_waiting'" class="flex items-center gap-2 flex-wrap">
-            <span class="text-[0.8125rem] font-semibold tracking-widest px-2.5 py-1 rounded bg-[var(--ds-color-surface-soft)] border border-[var(--ds-color-border)]">
+            <span class="text-sm font-semibold tracking-wider tabular-nums px-2.5 py-1 rounded-[var(--ds-radius-sm)] bg-[var(--ds-color-surface-soft)]">
               {{ waitingRoomCode }}
             </span>
-            <button type="button" class="ds-btn ds-btn--sm" @click="copyRoomCode">
+            <button type="button" class="ds-btn ds-btn--soft ds-btn--sm" @click="copyRoomCode">
               <IconSvg name="copy" :size="14" /> 复制
             </button>
-            <button type="button" class="ds-btn ds-btn--sm" :disabled="matchBusy" @click="cancelMatchmaking">
+            <button type="button" class="ds-btn ds-btn--ghost ds-btn--sm" :disabled="matchBusy" @click="cancelMatchmaking">
               取消房间
             </button>
           </div>
@@ -1054,7 +1055,7 @@ onUnmounted(() => {
           <button
             v-if="matchStatus === 'idle'"
             type="button"
-            class="ds-btn ds-btn--sm"
+            class="ds-btn ds-btn--soft ds-btn--sm"
             :disabled="matchBusy"
             @click="createFriendRoom"
           >
@@ -1064,19 +1065,19 @@ onUnmounted(() => {
           <button
             v-if="matchStatus !== 'playing'"
             type="button"
-            class="ds-btn ds-btn--sm"
+            class="ds-btn ds-btn--ghost ds-btn--sm"
             @click="startLocal2P"
           >
             本地双人
           </button>
         </div>
 
-        <div class="flex items-center gap-2 flex-wrap">
-          <label v-if="matchStatus === 'idle'" class="flex items-center gap-1 text-xs">
+        <div class="flex items-center gap-3 flex-wrap max-sm:w-full">
+          <label v-if="matchStatus === 'idle'" class="flex items-center gap-2 text-[0.8125rem] text-[var(--ds-color-text-2)]">
             <span>联机方式</span>
             <select
               v-model="networkMode"
-              class="ds-input !h-8 !w-28 text-[0.75rem]"
+              class="ds-select !w-34 md:!h-8 md:!w-30 md:!text-[0.8125rem]"
               :disabled="matchBusy"
               aria-label="联机方式"
             >
@@ -1087,7 +1088,7 @@ onUnmounted(() => {
           </label>
           <form
             v-if="matchStatus === 'idle'"
-            class="flex items-center gap-1.5"
+            class="flex items-center gap-2 max-sm:w-full"
             @submit.prevent="joinFriendRoom"
           >
             <input
@@ -1096,7 +1097,7 @@ onUnmounted(() => {
               maxlength="8"
               aria-label="房间码"
               placeholder="输入房间码"
-              class="ds-input !h-8 !w-28 text-center uppercase tracking-wider text-[0.8125rem]"
+              class="ds-input !w-34 min-w-0 max-sm:flex-1 text-center uppercase tracking-wider md:!h-8 md:!w-30 md:!text-[0.8125rem]"
             />
             <button
               type="submit"
@@ -1106,7 +1107,7 @@ onUnmounted(() => {
               加入
             </button>
           </form>
-          <span class="text-[0.75rem] text-[var(--ds-color-text-3)] tabular-nums">
+          <span class="text-[0.8125rem] text-[var(--ds-color-text-3)] tabular-nums">
             排队 {{ lobbyStats.queuedCount }} · 对战中 {{ lobbyStats.activeMatches }}
           </span>
         </div>
@@ -1115,47 +1116,30 @@ onUnmounted(() => {
 
     <!-- Leaderboard & Recent Matches -->
     <section class="ds-card min-w-0 px-4 py-4 lg:px-5 xl:max-h-[80dvh] xl:overflow-y-auto">
-      <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--ds-color-border)]">
+      <div class="flex items-center justify-between gap-3 mb-2">
         <div class="flex items-center gap-2">
           <IconSvg name="trophy" :size="18" class="text-[var(--ds-color-brand-text)]" />
           <h2 class="text-[1.0625rem] font-semibold">排行榜</h2>
         </div>
 
-        <div class="flex items-center gap-1.5 flex-wrap">
-          <button
-            type="button"
-            class="ds-btn ds-btn--sm"
-            :class="boardTab === 'campaign' ? 'ds-btn--primary' : ''"
-            @click="boardTab = 'campaign'"
-          >
-            单人闯关榜
-          </button>
-          <button
-            type="button"
-            class="ds-btn ds-btn--sm"
-            :class="boardTab === 'versus' ? 'ds-btn--primary' : ''"
-            @click="boardTab = 'versus'"
-          >
-            双人对战榜
-          </button>
-          <button
-            type="button"
-            class="ds-btn ds-btn--sm"
-            :class="boardTab === 'recent' ? 'ds-btn--primary' : ''"
-            @click="boardTab = 'recent'"
-          >
-            近期战绩
-          </button>
-          <button
-            type="button"
-            class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
-            title="刷新"
-            aria-label="刷新排行榜"
-            @click="loadLeaderboard"
-          >
-            <IconSvg name="refresh" :size="15" />
-          </button>
-        </div>
+        <button
+          type="button"
+          class="ds-btn ds-btn--ghost ds-btn--sm !px-2"
+          title="刷新"
+          aria-label="刷新排行榜"
+          @click="loadLeaderboard"
+        >
+          <IconSvg name="refresh" :size="16" />
+        </button>
+      </div>
+      <div class="ds-segment game-tabs" role="group" aria-label="排行榜分类">
+        <button
+          v-for="(label, key) in boardTabs"
+          :key="key"
+          type="button"
+          :aria-pressed="boardTab === key"
+          @click="boardTab = key"
+        >{{ label }}</button>
       </div>
 
       <!-- My Stats Strip -->
@@ -1167,13 +1151,13 @@ onUnmounted(() => {
         <span class="font-medium">
           我的成绩：{{ myBoardStats.rank ? `第 ${myBoardStats.rank} 名` : '未上榜' }}
         </span>
-        <div v-if="boardTab === 'campaign'" class="flex items-center gap-4 tabular-nums text-[var(--ds-color-text-2)]">
+        <div v-if="boardTab === 'campaign'" class="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-[var(--ds-color-text-2)]">
           <span>通关 {{ myBoardStats.completedCount }}/{{ gameState.totalLevels }}</span>
           <span>钥匙 {{ myBoardStats.keysCount }}</span>
           <span>死亡 {{ myBoardStats.totalDeaths }}</span>
           <span>耗时 {{ formatDuration(myBoardStats.playSeconds) }}</span>
         </div>
-        <div v-else class="flex items-center gap-4 tabular-nums text-[var(--ds-color-text-2)]">
+        <div v-else class="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-[var(--ds-color-text-2)]">
           <span>积分 {{ myBoardStats.versusRating }}</span>
           <span>胜/负 {{ myBoardStats.versusWins }}/{{ myBoardStats.versusLosses }}</span>
           <span>胜率 {{ winRate(myBoardStats.versusWins, myBoardStats.versusLosses) }}</span>
@@ -1296,6 +1280,61 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.game-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-color-surface);
+}
+.game-tools .ds-btn {
+  flex: auto;
+  padding-inline: 9px;
+  color: var(--ds-color-text-2);
+}
+.game-tools .ds-btn:hover:not(:disabled) { background: var(--ds-color-brand-soft); }
+@media (max-width: 639px) {
+  .game-tools { width: 100%; }
+  .game-entry > .ds-btn { flex: auto; padding-inline: 8px; }
+}
+.game-tabs {
+  width: 100%;
+  max-width: 28rem;
+}
+.game-tabs button {
+  flex: 1;
+  padding-inline: 4px;
+  white-space: normal;
+}
+/* Standalone versions of the core may not supply segmented controls yet. */
+@layer components {
+  .game-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 4px;
+    background: var(--ds-color-surface-soft);
+    border-radius: var(--ds-radius-md);
+  }
+  .game-tabs button {
+    min-height: 32px;
+    font-size: var(--ds-text-xs);
+    border-radius: var(--ds-radius-sm);
+    color: var(--ds-color-text-2);
+    cursor: pointer;
+  }
+  .game-tabs [aria-pressed="true"] {
+    background: var(--ds-color-surface);
+    box-shadow: inset 0 0 0 1px var(--ds-color-border);
+    color: var(--ds-color-brand-text);
+    font-weight: 600;
+  }
+  @media (max-width: 767px) {
+    .game-tabs button { min-height: 44px; }
+  }
+}
+
 .game-pill {
   display: inline-flex;
   align-items: center;

@@ -4,11 +4,13 @@ Cardien 的独立游戏扩展，包含 Level Devil 单人闯关、排行榜、�
 
 ## 安装
 
-将本仓库 v1.0.1 和 [Cardien v2.26.0](https://github.com/QiReal2134/Cardien/releases/tag/v2.26.0) 检出到同级目录。需要社区扩展时可同时使用 [GXSC-plugin v1.5.1](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.1)。从内置游戏的 GXSC v1.3.x 迁移时，请备份数据库和配置，在新目录组装三个版本并一起部署。
+将本仓库 v1.0.2 和 [Cardien v2.27.0](https://github.com/QiReal2134/Cardien/releases/tag/v2.27.0) 检出到同级目录。需要社区扩展时可同时使用 [GXSC-plugin v1.5.2](https://github.com/QiReal2134/GXSC-plugin/releases/tag/v1.5.2)。从内置游戏的 GXSC v1.3.x 迁移时，请备份数据库和配置，在新目录组装三个版本并一起部署。
 
 在 Cardien 核心目录执行 `npm run game:install -- ../Game-plugin`，然后运行 `npm run check` 并重启服务。新论坛在「站点配置」开启游戏，双插件站点在「GXSC 扩展」开启。仅拆分版 GXSC 支持同时安装。插件开关中的 `game` 控制入口和接口。
 
-更新使用 `npm run game:replace -- ../Game-plugin`，卸载使用 `npm run game:uninstall`。重新构建并一起部署后端及前端。卸载保留数据库中的存档与历史战绩。旧版核心或 GXSC 的预编译组合包不包含本插件，安装 Game 的站点需使用匹配的本地构建。
+Cardien v2.26.0 及以上版本支持通过后台「系统更新」更新已安装的 Game 插件。请确认目标 Release 包含匹配核心与所有已安装插件版本的组合包及同名 `.sha256`。
+
+手动更新使用 `npm run game:replace -- ../Game-plugin`，卸载使用 `npm run game:uninstall`。重新构建并一起部署后端及前端。卸载保留数据库中的存档与历史战绩。
 
 ## 联机传输
 
