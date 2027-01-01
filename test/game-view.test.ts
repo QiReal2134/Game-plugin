@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import GameView from '../web/views/game/GameView.vue';
 
 const game = vi.hoisted(() => ({
-  leave: vi.fn(), status: vi.fn(), queue: vi.fn(), confirm: vi.fn(),
+  leave: vi.fn(), status: vi.fn(), queue: vi.fn(), confirm: vi.fn(), local: vi.fn(), cancel: vi.fn(),
   start: vi.fn(), finish: vi.fn(), map: vi.fn(), observedGoal: vi.fn(() => false),
 }));
 vi.mock('@web/stores/auth', () => ({ useAuthStore: () => ({ currentUid: 'local', isLoggedIn: true }) }));
@@ -16,7 +16,7 @@ vi.mock('../web/game-api', () => ({
     getGameLeaderboard: async () => ({ items: [], myStats: null, lobby: { queuedCount: 0, activeMatches: 0 } }),
     getGameProgress: async () => ({ completed: [], keys: [], totalDeaths: 0, playSeconds: 0 }),
     getGameMatchStatus: game.status, leaveGameMatch: game.leave, joinGameQueue: game.queue,
-    cancelGameQueue: async () => ({ cancelled: true }),
+    cancelGameQueue: async () => game.cancel(),
     confirmGameRoundWin: game.confirm,
   },
 }));
@@ -24,6 +24,7 @@ vi.mock('../web/views/game/levelDevilController', () => ({
   loadLevelDevilRuntime: async () => ({}),
   LevelDevilController: class {
     startOnlineMatch = game.start;
+    startLocalVersus = game.local;
     finishOnlineMatch = game.finish;
     returnToMap = game.map;
     hasObservedRemoteGoal = game.observedGoal;
@@ -66,9 +67,73 @@ function button(text: string) {
 }
 afterEach(() => {
   app.unmount();
+  vi.useRealTimers();
   document.body.replaceChildren();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
+});
+
+it('restores queue and room snapshots and clears expired room codes on reconnect', async () => {
+  const emit = await mount();
+  await emit('queue_status', { state: 'queued', queuedCount: 2 });
+  expect(button('匹配中… 取消')).toBeTruthy();
+  expect(document.body.textContent).toContain('排队 2');
+  await emit('room_waiting', { code: 'ABCDEF' });
+  expect(document.body.textContent).toContain('ABCDEF');
+  expect(button('取消房间')).toBeTruthy();
+  await emit('connected', { ok: true });
+  expect(document.body.textContent).not.toContain('ABCDEF');
+  expect(button('在线匹配')).toBeTruthy();
+  await emit('room_waiting', { code: 'NEW123' });
+  await emit('room_expired', { code: 'ABCDEF' });
+  expect(document.body.textContent).toContain('NEW123');
+  await emit('room_expired', { code: 'NEW123' });
+  expect(button('创建房间')).toBeTruthy();
+});
+
+it('does not start local play while online cancellation is unconfirmed or a match has arrived', async () => {
+  const emit = await mount();
+  await emit('queue_status', { state: 'queued', queuedCount: 1 });
+  game.cancel.mockRejectedValueOnce(new Error('offline'));
+  button('本地双人').click();
+  await nextTick();
+  await vi.waitFor(() => expect(button('匹配中… 取消').disabled).toBe(false));
+  expect(game.local).not.toHaveBeenCalled();
+  let resolve!: (value: unknown) => void;
+  game.cancel.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  button('本地双人').click();
+  await nextTick();
+  expect(button('本地双人').disabled).toBe(true);
+  await emit('match_found', match);
+  resolve({ cancelled: true });
+  await nextTick();
+  await nextTick();
+  expect(game.start).toHaveBeenCalledOnce();
+  expect(game.local).not.toHaveBeenCalled();
+});
+
+it('reconnects a terminally closed stream during an active match and resumes the next round', async () => {
+  vi.useFakeTimers();
+  const streams: Array<EventTarget & { readyState: number }> = [];
+  vi.stubGlobal('EventSource', class extends EventTarget {
+    static CLOSED = 2;
+    readyState = 1;
+    constructor() { super(); streams.push(this); }
+    close() { this.readyState = 2; }
+  });
+  app = createApp(GameView);
+  app.mount(document.body.appendChild(document.createElement('main')));
+  await nextTick();
+  const found = (round: number) => new MessageEvent('match_found', { data: JSON.stringify({ ...match, round }) });
+  streams[0]!.dispatchEvent(found(1));
+  streams[0]!.readyState = 2;
+  streams[0]!.dispatchEvent(new Event('error'));
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(streams).toHaveLength(2);
+  streams[0]!.dispatchEvent(found(42));
+  streams[1]!.dispatchEvent(found(2));
+  expect(game.start).toHaveBeenCalledTimes(2);
+  expect(game.start).toHaveBeenLastCalledWith(expect.objectContaining({ round: 2 }));
 });
 
 it.each([

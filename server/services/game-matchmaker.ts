@@ -204,20 +204,29 @@ export class GameMatchmaker {
   renewQueue(userId: string) {
     const entry = this.queue.get(userId);
     if (entry && this.streams.has(userId)) entry.renewedAt = this.now();
+    // A quiet lobby still needs to retire expired invitations on its SSE heartbeat.
+    const code = this.userToRoom.get(userId);
+    const room = code && this.rooms.get(code);
+    if (room) this.expireRoom(room, this.now());
+  }
+
+  private expireRoom(room: WaitingRoom, nowMs: number) {
+    if (nowMs - room.createdAt < ROOM_TTL_MS) return;
+    this.rooms.delete(room.code);
+    if (this.userToRoom.get(room.host.userId) === room.code) {
+      this.userToRoom.delete(room.host.userId);
+      this.pushToUser(room.host.userId, 'room_expired', { code: room.code });
+    }
   }
 
   private cleanupStale(nowMs = this.now()): void {
     for (const [uid, entry] of this.queue) {
-      if (nowMs - entry.renewedAt >= QUEUE_TTL_MS) this.queue.delete(uid);
-    }
-    for (const [code, room] of this.rooms.entries()) {
-      if (nowMs - room.createdAt > ROOM_TTL_MS) {
-        this.rooms.delete(code);
-        if (this.userToRoom.get(room.host.userId) === code) {
-          this.userToRoom.delete(room.host.userId);
-        }
+      if (nowMs - entry.renewedAt >= QUEUE_TTL_MS) {
+        this.queue.delete(uid);
+        this.pushToUser(uid, 'queue_status', { state: 'idle', queuedCount: this.queue.size });
       }
     }
+    for (const room of this.rooms.values()) this.expireRoom(room, nowMs);
     for (const [matchId, match] of this.matches.entries()) {
       // Direct games have no periodic state POSTs while both streams are live.
       if (match.status === 'settling' || match.peerSession?.next === 'done') continue;
@@ -225,6 +234,8 @@ export class GameMatchmaker {
         this.matches.delete(matchId);
         if (this.userToMatch.get(match.p1.userId) === matchId) this.userToMatch.delete(match.p1.userId);
         if (this.userToMatch.get(match.p2.userId) === matchId) this.userToMatch.delete(match.p2.userId);
+        this.pushToUser(match.p1.userId, 'match_expired', { matchId });
+        this.pushToUser(match.p2.userId, 'match_expired', { matchId });
       }
     }
   }
@@ -316,7 +327,10 @@ export class GameMatchmaker {
       client.send('match_found', this.serializeMatchForUser(match, userId));
       this.refreshPeerSession(match);
     } else if (this.queue.has(userId)) {
-      client.send('queue_status', { state: 'queued', queuedCount: this.queue.size });
+      // An opponent may have queued during this player's disconnect grace.
+      if (!this.pairQueuedPlayers()) {
+        client.send('queue_status', { state: 'queued', queuedCount: this.queue.size });
+      }
     } else if (this.userToRoom.has(userId)) {
       client.send('room_waiting', { code: this.userToRoom.get(userId) });
     } else {
@@ -508,6 +522,19 @@ export class GameMatchmaker {
     return match;
   }
 
+  private pairQueuedPlayers(): ActiveMatch | undefined {
+    let first: MatchPlayerInfo | undefined;
+    for (const { player } of this.queue.values()) {
+      if (!this.streams.has(player.userId)) continue;
+      if (first) {
+        this.queue.delete(first.userId);
+        this.queue.delete(player.userId);
+        return this.createActiveMatch(first, player, 'queue');
+      }
+      first = player;
+    }
+  }
+
   enqueue(player: MatchPlayerInfo): {
     status: 'matched' | 'queued' | 'offline';
     match?: ReturnType<GameMatchmaker['serializeMatchForUser']>;
@@ -527,20 +554,10 @@ export class GameMatchmaker {
       }
     }
 
-    this.removeUserFromWaiting(player.userId);
-
-    // Find first waiting opponent
-    let opponentEntry: QueueEntry | null = null;
-    for (const [uid, entry] of this.queue.entries()) {
-      if (uid !== player.userId && this.streams.has(uid)) {
-        opponentEntry = entry;
-        this.queue.delete(uid);
-        break;
-      }
-    }
-
-    if (opponentEntry) {
-      const match = this.createActiveMatch(opponentEntry.player, player, 'queue');
+    if (this.userToRoom.has(player.userId)) this.removeUserFromWaiting(player.userId);
+    this.queue.set(player.userId, { player, renewedAt: this.now() });
+    const match = this.pairQueuedPlayers();
+    if (match) {
       return {
         status: 'matched',
         match: this.serializeMatchForUser(match, player.userId),
@@ -548,12 +565,13 @@ export class GameMatchmaker {
       };
     }
 
-    this.queue.set(player.userId, { player, renewedAt: this.now() });
     return { status: 'queued', queuedCount: this.queue.size };
   }
 
   cancelWaiting(userId: string): void {
+    if (!this.queue.has(userId) && !this.userToRoom.has(userId)) return;
     this.removeUserFromWaiting(userId);
+    this.pushToUser(userId, 'queue_status', { state: 'idle', queuedCount: this.queue.size });
   }
 
   createRoom(player: MatchPlayerInfo): { code: string } | { error: string; status: 400 | 409 } {
@@ -765,13 +783,19 @@ export class GameMatchmaker {
         disputed: false,
       };
       const opponentId = winnerSlot === 0 ? match.p2.userId : match.p1.userId;
-      this.pushToUser(opponentId, 'round_verify', {
-        matchId: match.id,
-        round,
-        winnerSlot,
-        x: claimPos.x!,
-        y: claimPos.y!,
-      });
+      // Older tabs receive lifecycle events but no live state. They cannot
+      // verify the trajectory and would dispute every point from a P2P game.
+      try {
+        this.latestStream(opponentId)?.send('round_verify', {
+          matchId: match.id,
+          round,
+          winnerSlot,
+          x: claimPos.x!,
+          y: claimPos.y!,
+        });
+      } catch {
+        /* The pending claim can be retried when the opponent reconnects. */
+      }
       return { accepted: false, pending: true };
     }
 

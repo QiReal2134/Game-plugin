@@ -50,6 +50,8 @@ let controller: LevelDevilController | null = null;
 let generation = 0;
 const legacyAvailable = ref(false);
 let eventSource: EventSource | null = null;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectAttempts = 0;
 let gamePeer: GamePeer | null = null;
 let pendingPeerSession: GamePeerSession | null = null;
 let relayId = '';
@@ -436,6 +438,7 @@ function getEventSourceOpenState(): number {
 
 function connectMatchStream() {
   if (!auth.isLoggedIn || !controller) return;
+  clearTimeout(reconnectTimer);
   const closedState = getEventSourceClosedState();
   if (eventSource && eventSource.readyState !== closedState) return;
   if (eventSource) {
@@ -448,16 +451,63 @@ function connectMatchStream() {
   );
   eventSource = es;
 
+  es.addEventListener('open', () => {
+    if (es === eventSource) reconnectAttempts = 0;
+  });
   es.addEventListener('error', () => {
     if (es === eventSource && es.readyState === getEventSourceClosedState()) {
       eventSource = null;
+      // CLOSED, unlike CONNECTING, cannot recover automatically. Try again
+      // within the disconnect grace period and back off on repeated errors.
+      if (matchStatus.value !== 'idle' || matchBusy.value) {
+        reconnectTimer = setTimeout(() => {
+          if (matchStatus.value !== 'idle' || matchBusy.value) connectMatchStream();
+        }, Math.min(15_000, 1000 * 2 ** reconnectAttempts++));
+      }
     }
   });
 
   es.addEventListener('connected', () => {
     if (es !== eventSource) return;
-    if (matchStatus.value === 'queued') matchStatus.value = 'idle';
+    if (!activeMatch.value) {
+      matchStatus.value = 'idle';
+      waitingRoomCode.value = '';
+    }
     if (activeMatch.value && !leaveBusy.value) void checkMatchStatus(activeMatch.value.matchId);
+  });
+  es.addEventListener('queue_status', (ev) => {
+    if (es !== eventSource || activeMatch.value) return;
+    try {
+      const { state, queuedCount } = JSON.parse((ev as MessageEvent).data);
+      if (state !== 'queued' && state !== 'idle') return;
+      matchStatus.value = state;
+      waitingRoomCode.value = '';
+      if (Number.isInteger(queuedCount)) lobbyStats.value.queuedCount = queuedCount;
+    } catch { /* ignore invalid snapshots */ }
+  });
+  es.addEventListener('room_waiting', (ev) => {
+    if (es !== eventSource || activeMatch.value) return;
+    try {
+      const { code } = JSON.parse((ev as MessageEvent).data);
+      if (typeof code !== 'string' || !code) return;
+      waitingRoomCode.value = code;
+      matchStatus.value = 'room_waiting';
+    } catch { /* ignore invalid snapshots */ }
+  });
+  es.addEventListener('room_expired', (ev) => {
+    if (es !== eventSource || matchStatus.value !== 'room_waiting') return;
+    try {
+      if (JSON.parse((ev as MessageEvent).data).code !== waitingRoomCode.value) return;
+      waitingRoomCode.value = '';
+      matchStatus.value = 'idle';
+      site.notify('房间已过期', 'error');
+    } catch { /* ignore invalid snapshots */ }
+  });
+  es.addEventListener('match_expired', (ev) => {
+    if (es !== eventSource || !activeMatch.value) return;
+    try {
+      finishMatch(JSON.parse((ev as MessageEvent).data).matchId);
+    } catch { /* ignore invalid snapshots */ }
   });
   es.addEventListener('match_found', (ev) => {
     if (es !== eventSource) return;
@@ -569,6 +619,8 @@ function connectMatchStream() {
 }
 
 function disconnectMatchStream() {
+  clearTimeout(reconnectTimer);
+  reconnectAttempts = 0;
   closeGamePeer();
   if (eventSource) {
     eventSource.close();
@@ -655,6 +707,7 @@ async function cancelMatchmaking() {
     matchStatus.value = 'idle';
     waitingRoomCode.value = '';
     void loadLeaderboard();
+    return true;
   } catch (err) {
     if (current()) site.notify(err instanceof Error ? err.message : '取消失败', 'error');
   } finally {
@@ -777,9 +830,10 @@ async function leaveOnlineMatch() {
   }
 }
 
-function startLocal2P() {
+async function startLocal2P() {
+  if (matchBusy.value || activeMatch.value) return;
   if (matchStatus.value === 'queued' || matchStatus.value === 'room_waiting') {
-    void cancelMatchmaking();
+    if (!(await cancelMatchmaking()) || activeMatch.value) return;
   }
   canvasRef.value?.focus({ preventScroll: true });
   controller?.startLocalVersus();
@@ -1066,6 +1120,7 @@ onUnmounted(() => {
             v-if="matchStatus !== 'playing'"
             type="button"
             class="ds-btn ds-btn--ghost ds-btn--sm"
+            :disabled="matchBusy"
             @click="startLocal2P"
           >
             本地双人

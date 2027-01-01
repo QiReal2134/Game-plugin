@@ -466,20 +466,23 @@ export class LevelDevilController {
     return merged;
   }
 
-  private persistSave(cloud?: { totalDeaths: number; playSeconds: number }): void {
-    if (this.readFailed || this.persisted === JSON.stringify(this.save)) return;
+  private persistSave(): void {
+    if (this.readFailed || (!this.pendingMute && this.persisted === JSON.stringify(this.save))) return;
     try {
       this.loadSave();
       if (this.readFailed) return;
       appendProgress(this.storageKey, {
         completed: this.save.completed, keys: this.save.keys, unlockAll: this.save.unlockAll,
         deaths: this.pendingDeaths, seconds: this.pendingSeconds,
-        cloudDeaths: cloud?.totalDeaths, cloudSeconds: cloud?.playSeconds,
+        // Carry merged counters through retries even if the original cloud write failed.
+        cloudDeaths: this.save.totalDeaths, cloudSeconds: this.save.playSeconds,
         muted: this.pendingMute ? this.save.muted : undefined,
       });
       this.pendingDeaths = this.pendingSeconds = 0;
       this.pendingMute = false;
-      this.save = this.loadSave();
+      const saved = this.loadSave();
+      if (this.readFailed) return;
+      this.save = saved;
       this.persisted = JSON.stringify(this.save);
       this.engine.savedKeys = new Set(this.save.keys);
       this.ld.sfx.setMuted(this.save.muted);
@@ -518,7 +521,7 @@ export class LevelDevilController {
     this.save.totalDeaths = Math.max(this.save.totalDeaths, Math.floor(cloud.totalDeaths || 0));
     this.save.playSeconds = Math.max(this.save.playSeconds, cloud.playSeconds || 0);
     this.engine.savedKeys = new Set(this.save.keys);
-    this.persistSave(cloud);
+    this.persistSave();
     this.emitState(true);
     return this.getSaveSnapshot();
   }
@@ -657,7 +660,6 @@ export class LevelDevilController {
     });
     this.engine.loadLevel(this.raceLevels[safeIdx], safeIdx, true);
     this.clearInputs();
-    this.resetRemoteSmoothing();
     this.onlineRoundLoaded = session.round;
     this.uiState.screen = 'playing';
     this.uiState.paused = false;
@@ -672,6 +674,7 @@ export class LevelDevilController {
     // never fall back to local slot 0 or get dropped.
     this.onlineSession = { ...session, scores: { ...session.scores } };
     this.onlineRoundLoaded = 0;
+    this.resetRemoteSmoothing();
     this.onlineWinReportedRound = 0;
     this.uiState.quickPlay = false;
     this.uiState.twoPlayer = true;
@@ -699,8 +702,10 @@ export class LevelDevilController {
     if (seed !== undefined) this.onlineSession.seed = seed;
     this.uiState.versusScore = { ...scores };
     this.onlineWinReportedRound = 0;
-    // Block state emit/apply until the new round's level is actually loaded.
+    // Start tracking the new round before the curtain closes. Loading the
+    // local level later must not erase packets or goal evidence already seen.
     this.onlineRoundLoaded = 0;
+    this.resetRemoteSmoothing();
     this.clearInputs();
     if (!this.raceLevels.length) return;
 
@@ -852,9 +857,8 @@ export class LevelDevilController {
       p.initX !== undefined &&
       p.initY !== undefined &&
       Math.hypot(peer.x - p.initX, peer.y - p.initY) > 1.5;
-    const hasActiveInput =
-      peer.inputs.left || peer.inputs.right || peer.inputs.jump || peer.inputs.down;
-    if (this.engine.countdownActive && (movedFromSpawn || hasActiveInput || peer.dead)) {
+    // A held direction is broadcast before GO, while the player is still at spawn.
+    if (this.engine.countdownActive && (movedFromSpawn || peer.dead)) {
       this.engine.countdownActive = false;
       this.engine.countdownStep = 3;
       this.engine.countdownTimer = 0.25;
@@ -1118,7 +1122,8 @@ export class LevelDevilController {
   }
 
   toggleMute(): void {
-    this.save.muted = !this.loadSave().muted;
+    const stored = this.loadSave();
+    this.save.muted = !(this.readFailed || this.pendingMute ? this.save.muted : stored.muted);
     this.pendingMute = true;
     this.ld.sfx.setMuted(this.save.muted);
     this.persistSave();

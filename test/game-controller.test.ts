@@ -66,6 +66,32 @@ it('isolates local progress across A → guest → B → A and keeps unclaimed s
   again.destroy();
 });
 
+it('keeps cloud counters and mute changes in memory until local storage accepts the write', () => {
+  vi.stubGlobal('requestAnimationFrame', () => 0);
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  const runtime = {
+    LEVEL_COUNT: 254, LEVELS: [], Renderer: class {},
+    GameEngine: class { clearAllInputs() {} },
+    sfx: { setMuted() {} },
+  } as unknown as ConstructorParameters<typeof LevelDevilController>[0];
+  const player = () => new LevelDevilController(runtime, document.createElement('canvas'), {}, 'local');
+  const ctrl = player();
+  const full = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+  try {
+    ctrl.mergeCloudSave({ completed: [0], keys: [], totalDeaths: 12, playSeconds: 99 });
+    ctrl.toggleMute();
+    expect(ctrl.getSaveSnapshot().muted).toBe(true);
+    ctrl.toggleMute();
+    expect(ctrl.getSaveSnapshot().muted).toBe(false);
+  } finally {
+    full.mockRestore();
+    ctrl.destroy();
+  }
+  const restored = player();
+  expect(restored.getSaveSnapshot()).toMatchObject({ completed: [0], totalDeaths: 12, playSeconds: 99, muted: false });
+  restored.destroy();
+});
+
 it.each([[390, 844], [800, 600], [1800, 480]])('maps a centered contain canvas at %dx%d', (width, height) => {
   const rect = { left: 10, top: 20, width, height };
   const scale = Math.min(width / 854, height / 480);
@@ -165,6 +191,12 @@ it('suppresses stale emits during round transition curtain and never drops repla
   ctrl.advanceOnlineRound(3, 4, { p1: 1, p2: 1 }, 123);
   ctrl.setTouchInput(2, 'right', 0, true);
   expect(emitted).toEqual([]); // blocked until curtain midpoint loads round 3
+  ctrl.applyRemotePeerState({
+    matchId: 'm1', round: 3, slot: 0, seq: 1, x: 451, y: 50,
+    vx: 0, vy: 0, facing: 1, dead: false, respawnDelay: 0,
+    inputs: { left: false, right: false, jump: false, down: false },
+  });
+  expect(ctrl.hasObservedRemoteGoal('m1', 3)).toBe(true);
 
   // Step frame past curtain duration (0.24s) to trigger midpoint load of round 3 (level 0-1-5: P2 at x=416).
   let t = performance.now();
@@ -177,6 +209,7 @@ it('suppresses stale emits during round transition curtain and never drops repla
   expect(emitted.length).toBeGreaterThan(0);
   expect(emitted[emitted.length - 1]!.round).toBe(3);
   expect(emitted[emitted.length - 1]!.x).toBeGreaterThan(300);
+  expect(ctrl.hasObservedRemoteGoal('m1', 3)).toBe(true);
 
   // A new match may arrive before the old curtain reaches the podium.
   ctrl.finishOnlineMatch(0, { p1: 5, p2: 1 });
@@ -205,6 +238,14 @@ it('releases local countdown on active peer state, smooths remote movement, drop
   const ctrl = new LevelDevilController(runtime, document.createElement('canvas'), {}, 'p2');
   await ctrl.startOnlineMatch({ matchId: 'm2', mySlot: 1, round: 1, levelIdx: 0, seed: 7, scores: { p1: 0, p2: 0 } });
   const eng = (ctrl as unknown as { engine: ReturnType<typeof loadRealEngine>['ld']['GameEngine'] extends new (o: Record<string, unknown>) => infer R ? R : never }).engine;
+  expect(eng.countdownActive).toBe(true);
+
+  // Held keys are relayed during the countdown, before anyone can move.
+  ctrl.applyRemotePeerState({
+    matchId: 'm2', round: 1, slot: 0, seq: 8, x: eng.players[0]!.initX, y: eng.players[0]!.initY,
+    vx: 0, vy: 0, facing: 1, dead: false, respawnDelay: 0,
+    inputs: { left: false, right: true, jump: false, down: false },
+  });
   expect(eng.countdownActive).toBe(true);
 
   ctrl.applyRemotePeerState({
